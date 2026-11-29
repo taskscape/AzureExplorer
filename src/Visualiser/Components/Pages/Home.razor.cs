@@ -1,0 +1,308 @@
+using AzureArchitecture.Topology;
+using AzureArchitecture.Visualiser.Services;
+
+namespace AzureArchitecture.Visualiser.Components.Pages;
+
+public partial class Home
+{
+    private const string SubscriptionScope = "Subscription scope";
+    private static readonly StringComparer Ids = StringComparer.OrdinalIgnoreCase;
+    private readonly CancellationTokenSource lifetime = new();
+    private IReadOnlyDictionary<string, AzureResource> byId = new Dictionary<string, AzureResource>(Ids);
+    private AzureResource[] Resources { get; set; } = [];
+    private ResourceGroup[] Groups { get; set; } = [];
+    private Connection[] Connections { get; set; } = [];
+    private MapState State { get; set; } = MapState.Empty;
+    private string? ScopeGroup { get; set; }
+    private string? ScopeResource { get; set; }
+    private string? Selection { get; set; }
+    private string Query { get; set; } = "";
+    private bool FlowOnly { get; set; }
+    private ExplorerView View { get; set; }
+    private bool Inventory => View == ExplorerView.Inventory;
+    private double Zoom { get; set; } = 1;
+    private int ResourceCount => Resources.Count(resource => !resource.External);
+
+    private string Title => ScopeResource is not null ? Find(ScopeResource)?.Name ?? "Resource"
+        : ScopeGroup is not null ? GroupTitle(ScopeGroup)
+        : View == ExplorerView.ResourceMap ? "Resource map" : Inventory ? "Resource inventory" : "Azure topology";
+    private string Description => ScopeResource is not null ? "Composition, upstream dependencies and downstream data paths."
+        : ScopeGroup is not null ? "Resources in this group and their connections across the subscription."
+        : Inventory ? "Browse every Azure resource and open its composition."
+        : View == ExplorerView.ResourceMap ? "Explore individual resources and their connections across all groups."
+        : "Explore resource groups, dependencies and data flows across your subscription.";
+    private bool CanAnalyse => State.Snapshot is not null && Store.ApiConfigured && State.Documents.Length > 0 &&
+        ResourceCount >= 2 && !State.Analysing;
+    private string SnapshotStatus => State.Snapshot is null ? "Waiting for snapshot"
+        : State.SnapshotNotice is null ? "Watching snapshot" : "Showing last capture";
+
+    private string DocumentationStatus => State.Analysing ? "Extracting relationships with OpenAI…"
+        : State.Documents.Length == 0 ? "Add architecture files to the configured documentation folder."
+        : !Store.ApiConfigured ? "Set OPENAI_API_KEY to enable document analysis."
+        : State.Analysed ? $"{State.DocumentLinks.Length} documented relationship(s) in the current map."
+        : "Analyse the current files to add documented relationships.";
+
+    protected override void OnInitialized()
+    {
+        ReadState();
+        _ = WatchAsync(lifetime.Token);
+    }
+
+    private async Task WatchAsync(CancellationToken cancellationToken)
+    {
+        using var timer = new PeriodicTimer(TimeSpan.FromSeconds(1));
+        try
+        {
+            while (await timer.WaitForNextTickAsync(cancellationToken))
+            {
+                if (!ReferenceEquals(State, Store.Current))
+                    await InvokeAsync(() =>
+                    {
+                        ReadState();
+                        StateHasChanged();
+                    });
+            }
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+        }
+    }
+
+    private void ReadState()
+    {
+        State = Store.Current;
+        Resources = State.Snapshot?.Resources ?? [];
+        Connections = [..State.Snapshot?.Connections ?? [], ..State.DocumentLinks];
+        byId = Resources.ToDictionary(resource => resource.Id, Ids);
+        var groupDefinitions = State.Snapshot?.Groups ?? [];
+        Groups = groupDefinitions.Concat(Resources.Where(resource => !resource.External)
+                .Select(resource => new ResourceGroup(GroupKey(resource), resource.Location)))
+            .DistinctBy(group => group.Name, Ids).OrderBy(group => group.Name, Ids).ToArray();
+
+        if (ScopeResource is not null && !byId.ContainsKey(ScopeResource))
+            ShowOverview();
+        else if (ScopeResource is null && ScopeGroup is not null && Groups.All(group => !Same(group.Name, ScopeGroup)) &&
+            Resources.All(resource => !Same(GroupKey(resource), ScopeGroup)))
+            ShowOverview();
+        if (Selection is not null && SelectedNode is null)
+            Selection = null;
+    }
+
+    private async Task Analyse()
+    {
+        var work = Store.AnalyseAsync(automatic: false, lifetime.Token);
+        ReadState();
+        await work;
+        ReadState();
+    }
+
+    private MapLayout Layout => ScopeResource is not null && Find(ScopeResource) is { } resource
+        ? BuildResourceMap(resource)
+        : ScopeGroup is not null ? BuildGroupMap(ScopeGroup)
+        : View == ExplorerView.ResourceMap ? BuildFullMap() : BuildOverview();
+
+    private MapLayout BuildFullMap()
+    {
+        var nodes = Resources.Where(Matches).OrderBy(GroupKey, Ids).ThenBy(resource => resource.Id, Ids)
+            .Select(ResourceNode);
+        return Project(nodes, id => id);
+    }
+
+    private MapLayout BuildOverview()
+    {
+        var nodes = Groups.Select(GroupNode).ToList();
+        foreach (var group in Resources.Where(resource => resource.External).GroupBy(GroupKey, Ids))
+        {
+            if (nodes.All(node => !Same(node.Key, group.Key)))
+                nodes.Add(GroupNode(new ResourceGroup(group.Key, "")));
+        }
+
+        if (!string.IsNullOrWhiteSpace(Query))
+        {
+            var matchingGroups = Resources.Where(Matches).Select(GroupKey).ToHashSet(Ids);
+            nodes = nodes.Where(node => Contains(node.Name) || matchingGroups.Contains(node.Key)).ToList();
+        }
+
+        var linkGroups = FilteredLinks()
+            .Where(link => Find(link.From) is not null && Find(link.To) is not null)
+            .SelectMany(link => new[] { GroupKey(Find(link.From)!), GroupKey(Find(link.To)!) })
+            .ToHashSet(Ids);
+        return Project(nodes.OrderByDescending(node => linkGroups.Contains(node.Key))
+            .ThenByDescending(node => node.Meta != "0 resources").ThenBy(node => node.Name, Ids),
+            endpoint => Find(endpoint) is { } resource ? GroupKey(resource) : null);
+    }
+
+    private MapLayout BuildGroupMap(string group)
+    {
+        var members = Resources.Where(resource => Same(GroupKey(resource), group)).ToArray();
+        var partition = members.ToDictionary(resource => resource.Id,
+            resource => AncestorInGroup(resource, group).Id, Ids);
+        var roots = members.Where(resource => Same(partition[resource.Id], resource.Id));
+        var related = FilteredLinks().Where(link => partition.ContainsKey(link.From) || partition.ContainsKey(link.To))
+            .SelectMany(link => new[] { link.From, link.To }).Where(id => !partition.ContainsKey(id))
+            .Distinct(Ids).Select(Find).OfType<AzureResource>();
+        var matchedRoots = members.Where(Matches).Select(resource => partition[resource.Id]).ToHashSet(Ids);
+        var nodes = roots.Where(resource => matchedRoots.Contains(resource.Id))
+            .OrderBy(resource => resource.Name, Ids).Concat(related.Where(Matches).OrderBy(resource => resource.Name, Ids));
+        return Project(nodes.Select(ResourceNode), endpoint => partition.GetValueOrDefault(endpoint, endpoint));
+    }
+
+    private MapLayout BuildResourceMap(AzureResource root)
+    {
+        var prefix = root.Id + "/";
+        var children = Resources.Where(resource => resource.Id.StartsWith(prefix, StringComparison.OrdinalIgnoreCase)).ToArray();
+        var ids = children.Select(resource => resource.Id).Append(root.Id).ToHashSet(Ids);
+        var partition = children.ToDictionary(resource => resource.Id, resource =>
+        {
+            var cursor = resource;
+            while (Find(cursor.ParentId) is { } parent && !Same(parent.Id, root.Id) && ids.Contains(parent.Id))
+                cursor = parent;
+            return cursor.Id;
+        }, Ids);
+        partition.Add(root.Id, root.Id);
+        var immediate = children.Where(resource => Same(partition[resource.Id], resource.Id));
+        var related = FilteredLinks().Where(link => ids.Contains(link.From) || ids.Contains(link.To))
+            .SelectMany(link => new[] { link.From, link.To }).Where(id => !ids.Contains(id))
+            .Distinct(Ids).Select(Find).OfType<AzureResource>();
+        var matchedChildren = children.Where(Matches).Select(resource => partition[resource.Id]).ToHashSet(Ids);
+        var nodes = new[] { root }.Concat(immediate.Where(resource => matchedChildren.Contains(resource.Id))
+                .OrderBy(resource => resource.Name, Ids))
+            .Concat(related.Where(Matches).OrderBy(resource => resource.Name, Ids));
+        return Project(nodes.Select(ResourceNode), endpoint => partition.GetValueOrDefault(endpoint, endpoint));
+    }
+
+    private MapLayout Project(IEnumerable<MapNode> nodes, Func<string, string?> endpoint)
+    {
+        var visible = nodes.ToArray();
+        var keys = visible.Select(node => node.Key).ToHashSet(Ids);
+        var links = FilteredLinks().Select(link => (From: endpoint(link.From), To: endpoint(link.To), Link: link))
+            .Where(entry => entry.From is not null && entry.To is not null && keys.Contains(entry.From) && keys.Contains(entry.To))
+            .GroupBy(entry => (entry.From!.ToUpperInvariant(), entry.To!.ToUpperInvariant(),
+                entry.Link.Source == EvidenceSource.Documentation ? "documented"
+                    : entry.Link.Kind == ConnectionKind.DataFlow ? "flow" : "azure"))
+            .Select(group => new MapEdge(group.First().From!, group.First().To!, group.Select(entry => entry.Link).ToArray()))
+            .ToArray();
+        return new MapLayout(visible, links);
+    }
+
+    private AzureResource AncestorInGroup(AzureResource resource, string group)
+    {
+        while (Find(resource.ParentId) is { } parent && Same(GroupKey(parent), group))
+            resource = parent;
+        return resource;
+    }
+
+    private MapNode? SelectedNode =>
+        Find(Selection) is { } selected ? ResourceNode(selected)
+        : Selection is null ? null
+        : Groups.FirstOrDefault(group => Same(group.Name, Selection)) is { } group ? GroupNode(group)
+        : Resources.Any(resource => resource.External && Same(GroupKey(resource), Selection))
+            ? GroupNode(new ResourceGroup(Selection, "")) : null;
+
+    private Connection[] InspectedLinks
+    {
+        get
+        {
+            if (SelectedNode is not { } selected)
+                return [];
+            return FilteredLinks().Where(link => InSelection(link.From, selected) || InSelection(link.To, selected))
+                .OrderBy(link => link.Kind == ConnectionKind.DataFlow ? 0 : 1)
+                .ThenBy(link => link.Channel, Ids).ToArray();
+        }
+    }
+
+    private bool InSelection(string id, MapNode selected) => selected.Group is not null
+        ? Find(id) is { } resource && Same(GroupKey(resource), selected.Group)
+        : Same(id, selected.Key) || id.StartsWith(selected.Key + "/", StringComparison.OrdinalIgnoreCase);
+
+    private MapNode GroupNode(ResourceGroup group)
+    {
+        var count = Resources.Count(resource => Same(GroupKey(resource), group.Name));
+        return new MapNode(group.Name, GroupTitle(group.Name), group.Location.Length == 0 ? "Azure scope" : group.Location,
+            "groups", "Resource group", $"{count} {(count == 1 ? "resource" : "resources")}", Group: group.Name);
+    }
+
+    private MapNode ResourceNode(AzureResource resource)
+    {
+        var children = Resources.Count(candidate => Same(candidate.ParentId, resource.Id));
+        return new MapNode(resource.Id, resource.Name, resource.Service, ResourceIcon.For(resource.Type),
+            resource.External ? "Referenced" : Find(resource.ParentId) is not null ? "Child resource" : GroupTitle(GroupKey(resource)),
+            children == 0 ? "" : $"{children} {(children == 1 ? "child" : "children")}", resource);
+    }
+
+    private IEnumerable<Connection> FilteredLinks() =>
+        FlowOnly ? Connections.Where(link => link.Kind == ConnectionKind.DataFlow) : Connections;
+
+    private bool Matches(AzureResource resource) => Contains(resource.Name) || Contains(resource.Type) || Contains(GroupTitle(GroupKey(resource)));
+    private bool Contains(string value) => value.Contains(Query.Trim(), StringComparison.OrdinalIgnoreCase);
+    private AzureResource? Find(string? id) => id is not null ? byId.GetValueOrDefault(id) : null;
+    private static bool Same(string? left, string? right) => Ids.Equals(left, right);
+    private string GroupKey(AzureResource resource)
+    {
+        if (resource.External && State.Snapshot is { } snapshot &&
+            !resource.Id.StartsWith("/subscriptions/" + snapshot.SubscriptionId + "/", StringComparison.OrdinalIgnoreCase))
+            return "External subscription";
+        return resource.Group.Length > 0 ? resource.Group : SubscriptionScope;
+    }
+
+    private static string GroupTitle(string group) => group.Length == 0 ? SubscriptionScope : group;
+    private static string KindLabel(Connection link) => link.Kind switch
+    {
+        ConnectionKind.DataFlow => link.Source == EvidenceSource.Documentation ? "Documented flow" : "Configured data path",
+        ConnectionKind.Dependency => link.Source == EvidenceSource.Documentation ? "Documented dependency" : "Azure dependency",
+        _ => "ARM reference"
+    };
+
+    private void ShowOverview()
+    {
+        View = ExplorerView.Overview;
+        ScopeGroup = ScopeResource = Selection = null;
+        Query = "";
+    }
+
+    private void ShowInventory()
+    {
+        ShowOverview();
+        View = ExplorerView.Inventory;
+    }
+
+    private void ShowResourceMap()
+    {
+        ShowOverview();
+        View = ExplorerView.ResourceMap;
+    }
+
+    private void OpenGroup(string group)
+    {
+        View = ExplorerView.Overview;
+        ScopeGroup = Selection = group;
+        ScopeResource = null;
+        Query = "";
+    }
+
+    private void OpenResource(string id)
+    {
+        if (Find(id) is not { } resource)
+            return;
+        View = ExplorerView.Overview;
+        ScopeGroup = GroupKey(resource);
+        ScopeResource = Selection = resource.Id;
+        Query = "";
+    }
+
+    private void OpenNode(MapNode node)
+    {
+        if (node.Group is not null)
+            OpenGroup(node.Group);
+        else if (node.Resource is { } resource)
+            OpenResource(resource.Id);
+    }
+
+    public void Dispose()
+    {
+        lifetime.Cancel();
+        lifetime.Dispose();
+    }
+
+    private enum ExplorerView { Overview, ResourceMap, Inventory }
+}

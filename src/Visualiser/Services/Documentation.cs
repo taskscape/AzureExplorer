@@ -1,0 +1,76 @@
+using System.IO.Compression;
+using System.Xml;
+using System.Xml.Linq;
+
+namespace AzureArchitecture.Visualiser.Services;
+
+internal sealed record ArchitectureDocument(string Name, string Text);
+
+internal static class Documentation
+{
+    private static readonly HashSet<string> Extensions = new(StringComparer.OrdinalIgnoreCase)
+    {
+        ".txt", ".md", ".markdown", ".rst", ".adoc", ".json", ".yaml", ".yml", ".xml",
+        ".csv", ".bicep", ".tf", ".mmd", ".puml", ".docx"
+    };
+
+    public static async Task<(ArchitectureDocument[] Documents, string? Notice)> ReadAsync(
+        string directory, CancellationToken cancellationToken)
+    {
+        if (!Directory.Exists(directory))
+            return ([], null);
+
+        var documents = new List<ArchitectureDocument>();
+        var skipped = 0;
+        var files = Directory.EnumerateFiles(directory, "*", new EnumerationOptions
+        {
+            RecurseSubdirectories = true,
+            AttributesToSkip = FileAttributes.ReparsePoint | FileAttributes.Hidden
+        }).Where(path => Extensions.Contains(Path.GetExtension(path))).Order(StringComparer.OrdinalIgnoreCase);
+
+        foreach (var path in files)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            if (documents.Count >= 100 || new FileInfo(path).Length > 256 * 1024)
+            {
+                skipped++;
+                continue;
+            }
+
+            try
+            {
+                var content = Path.GetExtension(path).Equals(".docx", StringComparison.OrdinalIgnoreCase)
+                    ? ReadWord(path) : await File.ReadAllTextAsync(path, cancellationToken);
+                if (!string.IsNullOrWhiteSpace(content) && !content.Contains('\0'))
+                    documents.Add(new ArchitectureDocument(Path.GetRelativePath(directory, path), content));
+                else
+                    skipped++;
+            }
+            catch (Exception error) when (error is IOException or InvalidDataException or XmlException or UnauthorizedAccessException)
+            {
+                skipped++;
+            }
+        }
+
+        return (documents.ToArray(), skipped == 0 ? null : $"{skipped} document(s) skipped. Check format, access and size.");
+    }
+
+    private static string ReadWord(string path)
+    {
+        using var archive = ZipFile.OpenRead(path);
+        var entry = archive.GetEntry("word/document.xml");
+        if (entry is null || entry.Length > 1024 * 1024)
+            throw new InvalidDataException("Unsupported Word document.");
+
+        using var stream = entry.Open();
+        using var reader = XmlReader.Create(stream, new XmlReaderSettings
+        {
+            DtdProcessing = DtdProcessing.Prohibit,
+            MaxCharactersInDocument = 1024 * 1024
+        });
+        XNamespace ns = "http://schemas.openxmlformats.org/wordprocessingml/2006/main";
+        var document = XDocument.Load(reader);
+        return string.Join('\n', document.Descendants(ns + "p")
+            .Select(paragraph => string.Concat(paragraph.Descendants(ns + "t").Select(run => run.Value))));
+    }
+}

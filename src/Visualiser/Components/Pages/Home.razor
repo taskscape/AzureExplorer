@@ -1,0 +1,244 @@
+@page "/"
+@rendermode @(new InteractiveServerRenderMode(prerender: false))
+@implements IDisposable
+@inject ArchitectureStore Store
+
+<PageTitle>Azure Topology</PageTitle>
+
+<header class="app-header">
+    <a class="wordmark" href="/" aria-label="Azure Topology home">
+        <span class="brand-mark"><Icon Name="brand" Size="23" /></span>
+        <span>Azure<span class="wordmark-accent">Topology</span></span>
+    </a>
+    <div class="header-spacer"></div>
+    <span class="header-subscription"><Icon Name="groups" Size="15" /> @(State.Snapshot?.Subscription ?? "Azure subscription")</span>
+    <span class="status-pill @(State.Snapshot is not null && State.SnapshotNotice is null ? "online" : "")"><i></i>@SnapshotStatus</span>
+</header>
+
+<div class="workspace">
+    <aside class="sidebar" aria-label="Resource group navigation">
+        <div class="sidebar-heading">Explorer</div>
+        <button class="nav-item @(ScopeGroup is null && ScopeResource is null && View == ExplorerView.Overview ? "active" : "")" @onclick="ShowOverview"><Icon Name="groups" /> Overview</button>
+        <button class="nav-item @(View == ExplorerView.ResourceMap ? "active" : "")" @onclick="ShowResourceMap"><Icon Name="map" /> Resource map</button>
+        <button class="nav-item @(Inventory ? "active" : "")" @onclick="ShowInventory"><Icon Name="list" /> All resources <span class="nav-count">@ResourceCount</span></button>
+
+        <div class="sidebar-section">Resource groups <span>@Groups.Length</span></div>
+        <div class="group-navigation">
+            @foreach (var entry in Groups)
+            {
+                var count = Resources.Count(resource => !resource.External && Same(resource.Group, entry.Name));
+                <button @key="entry.Name" class="nav-item group-item @(Same(ScopeGroup, entry.Name) ? "active" : "")"
+                        title="@entry.Name" @onclick="() => OpenGroup(entry.Name)">
+                    <Icon Name="groups" Size="15" /><span class="nav-label">@entry.Name</span><span class="nav-count">@count</span>
+                </button>
+            }
+        </div>
+        <div class="sidebar-foot"><Icon Name="clock" Size="15" /><div>Last capture<strong>@(State.Snapshot?.CapturedAt.ToLocalTime().ToString("dd MMM yyyy · HH:mm:ss") ?? "Waiting for Azure")</strong></div></div>
+    </aside>
+
+    <main class="main-panel">
+        <div class="breadcrumbs">
+            <button @onclick="ShowOverview">Subscription</button>
+            @if (ScopeGroup is not null)
+            {
+                <Icon Name="chevron" Size="13" /><button @onclick="() => OpenGroup(ScopeGroup)">@GroupTitle(ScopeGroup)</button>
+            }
+            @if (ScopeResource is not null)
+            {
+                <Icon Name="chevron" Size="13" /><span>@Find(ScopeResource)?.Name</span>
+            }
+        </div>
+
+        <div class="intro">
+            <div>
+                <h1>@Title</h1>
+                <p>@Description</p>
+            </div>
+            <button class="analyse-button" disabled="@(!CanAnalyse)" @onclick="Analyse"><Icon Name="spark" Size="17" /> @(State.Analysing ? "Analysing…" : "Analyse documents")</button>
+        </div>
+
+        @if (State.SnapshotNotice is not null || State.DocumentationNotice is not null || State.AnalysisNotice is not null)
+        {
+            <div class="notice" role="status">@State.SnapshotNotice @State.DocumentationNotice @State.AnalysisNotice</div>
+        }
+        @if (State.Snapshot?.Notices.Length > 0)
+        {
+            <details class="capture-notice">
+                <summary>@State.Snapshot.Notices.Length Azure collection notice(s)</summary>
+                <ul>@foreach (var notice in State.Snapshot.Notices) { <li>@notice</li> }</ul>
+            </details>
+        }
+
+        <div class="metrics" aria-label="Inventory summary">
+            <div class="metric"><span class="metric-icon mint"><Icon Name="resource" Size="20" /></span><div><strong>@ResourceCount</strong><span>Azure resources</span></div></div>
+            <div class="metric"><span class="metric-icon blue"><Icon Name="groups" Size="20" /></span><div><strong>@Groups.Length</strong><span>Resource groups</span></div></div>
+            <div class="metric"><span class="metric-icon purple"><Icon Name="network" Size="20" /></span><div><strong>@Connections.Length</strong><span>Relationships</span></div></div>
+            <div class="metric"><span class="metric-icon amber"><Icon Name="file" Size="20" /></span><div><strong>@State.Documents.Length</strong><span>Source documents</span></div></div>
+        </div>
+
+        <section class="map-panel" aria-label="Architecture exploration">
+            <div class="panel-toolbar">
+                <div class="toolbar-title"><Icon Name="@(Inventory ? "list" : "map")" Size="18" /><strong>@(Inventory ? "Resource inventory" : "Dependency map")</strong></div>
+                <div class="toolbar-actions">
+                    @if (!Inventory)
+                    {
+                        <label class="filter-toggle"><input type="checkbox" @bind="FlowOnly" /><span>Data flow only</span></label>
+                    }
+                    <label class="search"><Icon Name="search" Size="16" /><input type="search" placeholder="Find resources…" aria-label="Find resources or groups" @bind="Query" @bind:event="oninput" /></label>
+                </div>
+            </div>
+
+            @if (State.Snapshot is null)
+            {
+                <div class="empty-map"><span class="metric-icon mint"><Icon Name="map" Size="22" /></span><h2>Waiting for the first snapshot</h2>
+                    <p>Run the downloader and save the snapshot to this location.</p><code>@Store.SnapshotPath</code></div>
+            }
+            else if (Inventory)
+            {
+                <div class="table-wrap">
+                    <table class="inventory-table">
+                        <thead><tr><th>Resource</th><th>Type</th><th>Resource group</th><th>Location</th></tr></thead>
+                        <tbody>
+                        @foreach (var resource in Resources.Where(Matches).OrderBy(resource => resource.Name, Ids))
+                        {
+                            <tr @key="resource.Id">
+                                <td><button @onclick="() => OpenResource(resource.Id)"><Icon Name="@ResourceIcon.For(resource.Type)" /> @resource.Name</button></td>
+                                <td>@resource.Type</td><td>@GroupTitle(resource.Group)</td><td>@resource.Location</td>
+                            </tr>
+                        }
+                        </tbody>
+                    </table>
+                </div>
+            }
+            else
+            {
+                var chart = Layout;
+                <div class="graph-scroll" aria-label="Directed relationship chart">
+                    @if (chart.Nodes.Length == 0)
+                    {
+                        <div class="empty-map"><Icon Name="search" Size="28" /><h2>No matching resources</h2><p>Change the search or select a different resource group.</p></div>
+                    }
+                    else
+                    {
+                        var positions = chart.Nodes.Select((node, index) => (node.Key, index)).ToDictionary(pair => pair.Key, pair => pair.index, Ids);
+                        <div class="graph-space" style="width:@(chart.Number(chart.Width * Zoom))px;height:@(chart.Number(chart.Height * Zoom))px;">
+                            <div class="graph-layer" style="width:@(chart.Width)px;height:@(chart.Height)px;transform:scale(@chart.Number(Zoom));">
+                                <svg class="graph-edges" width="@chart.Width" height="@chart.Height" aria-hidden="true">
+                                    <defs>
+                                        @foreach (var style in new[] { "azure", "flow", "documented" })
+                                        {
+                                            <marker id="@($"arrow-{style}")" class="@style" orient="auto" markerWidth="7" markerHeight="7" refX="5" refY="3">
+                                                <path d="M0,0 L6,3 L0,6" />
+                                            </marker>
+                                        }
+                                    </defs>
+                                    @for (var index = 0; index < chart.Edges.Length; index++)
+                                    {
+                                        var edge = chart.Edges[index];
+                                        var emphasized = Same(Selection, edge.From) || Same(Selection, edge.To);
+                                        <path class="edge @edge.Style @(emphasized ? "emphasized" : "")" d="@chart.Path(positions[edge.From], positions[edge.To], index)"
+                                              marker-end="@($"url(#arrow-{edge.Style})")"><title>@edge.Links.Length relationship(s)</title></path>
+                                    }
+                                </svg>
+                                @for (var index = 0; index < chart.Nodes.Length; index++)
+                                {
+                                    var node = chart.Nodes[index];
+                                    <div @key="node.Key" class="map-node @(Same(Selection, node.Key) ? "selected" : "")"
+                                         style="left:@(chart.X(index))px;top:@(chart.Y(index))px;width:@(MapLayout.CardWidth)px;height:@(MapLayout.CardHeight)px;">
+                                        <button class="node-select" title="@node.Name" aria-pressed="@Same(Selection, node.Key)" @onclick="() => Selection = node.Key">
+                                            <span class="node-icon @(node.Resource is null ? "mint" : ResourceIcon.For(node.Resource.Type))"><Icon Name="@node.Icon" Size="18" /></span>
+                                            <span class="node-copy"><strong>@node.Name</strong><small>@node.Subtitle</small></span>
+                                            <span class="node-foot"><span>@node.Badge</span><span>@node.Meta</span></span>
+                                        </button>
+                                        @if (node.CanOpen && (node.Group is not null || !Same(ScopeResource, node.Resource?.Id)))
+                                        {
+                                            <button class="node-open" aria-label="@($"Open {node.Name}")" title="Drill into composition" @onclick="() => OpenNode(node)"><Icon Name="open" Size="14" /></button>
+                                        }
+                                    </div>
+                                }
+                            </div>
+                        </div>
+                    }
+                </div>
+                <div class="map-footer">
+                    <div class="legend"><span><i class="legend-line azure"></i>Azure dependency or reference</span><span><i class="legend-line flow"></i>Azure data path</span><span><i class="legend-line documented"></i>Documented link</span></div>
+                    <div class="zoom" aria-label="Chart zoom">
+                        <button aria-label="Zoom out" @onclick="() => Zoom = Math.Max(.45, Zoom - .15)"><Icon Name="minus" Size="15" /></button>
+                        <span>@($"{Zoom:P0}")</span>
+                        <button aria-label="Zoom in" @onclick="() => Zoom = Math.Min(1.8, Zoom + .15)"><Icon Name="plus" Size="15" /></button>
+                        <button aria-label="Reset zoom" @onclick="() => Zoom = 1"><Icon Name="fit" Size="15" /></button>
+                    </div>
+                </div>
+            }
+        </section>
+    </main>
+
+    <aside class="inspector" aria-label="Inspector">
+        <div class="inspector-heading"><Icon Name="filter" Size="18" /><h2>Inspector</h2></div>
+        @if (SelectedNode is { } selected)
+        {
+            <div class="inspection">
+                <span class="node-icon mint"><Icon Name="@selected.Icon" Size="21" /></span>
+                <h3>@selected.Name</h3>
+                <p>@selected.Subtitle</p>
+                @if (selected.Resource is { } resource)
+                {
+                    <dl class="facts">
+                        <dt>ARM type</dt><dd>@resource.Type</dd>
+                        <dt>Resource group</dt><dd>@GroupTitle(resource.Group)</dd>
+                        <dt>Location</dt><dd>@(resource.Location.Length > 0 ? resource.Location : "Unavailable")</dd>
+                        @if (Find(resource.ParentId) is { } parent)
+                        {
+                            <dt>Parent</dt><dd><button class="parent-link" @onclick="() => OpenResource(parent.Id)">@parent.Name</button></dd>
+                        }
+                        @if (resource.Sku is not null) { <dt>SKU</dt><dd>@resource.Sku</dd> }
+                        @if (resource.Kind is not null) { <dt>Kind</dt><dd>@resource.Kind</dd> }
+                    </dl>
+                    @if (resource.External) { <p class="inspector-hint">Referenced by Azure. Inventory details are unavailable.</p> }
+                }
+                @if (selected.CanOpen && (selected.Group is not null || !Same(ScopeResource, selected.Resource?.Id)))
+                {
+                    <button class="detail-action" @onclick="() => OpenNode(selected)">@(selected.Group is null ? "View composition" : "Open resource group")<Icon Name="arrow" Size="15" /></button>
+                }
+            </div>
+        }
+
+        <section class="inspector-section">
+            <div class="section-title"><h3>Relationships</h3><span>@InspectedLinks.Length</span></div>
+            @if (InspectedLinks.Length == 0)
+            {
+                <p class="inspector-hint">@(Selection is null ? "Select a node to inspect its connections and the evidence behind them." : "No matching relationships for this selection.")</p>
+            }
+            @foreach (var link in InspectedLinks)
+            {
+                <details class="relation">
+                    <summary>
+                        <span class="relation-type @(link.Source == EvidenceSource.Documentation ? "documented" : link.Kind == ConnectionKind.DataFlow ? "flow" : "azure")">@KindLabel(link)</span>
+                        <span class="relation-name">@link.Channel</span>
+                        <span class="relation-direction">@Find(link.From)?.Name <Icon Name="arrow" Size="12" /> @Find(link.To)?.Name</span>
+                    </summary>
+                    <div class="relation-body">
+                        <div class="evidence-caption">@(link.Document ?? "Azure configuration")</div>
+                        <p>@link.Evidence</p>
+                        <div class="relation-actions"><button @onclick="() => OpenResource(link.From)">Source <Icon Name="open" Size="12" /></button><button @onclick="() => OpenResource(link.To)">Target <Icon Name="open" Size="12" /></button></div>
+                    </div>
+                </details>
+            }
+        </section>
+
+        <section class="inspector-section sources">
+            <div class="section-title"><h3>Documentation</h3><span>@State.Documents.Length</span></div>
+            <p class="inspector-hint">@DocumentationStatus</p>
+            @if (State.Documents.Length == 0)
+            {
+                <code class="documentation-path">@Store.DocumentationPath</code>
+            }
+            @if (State.Documents.Length > 0)
+            {
+                <ul class="doc-list">
+                    @foreach (var doc in State.Documents) { <li><Icon Name="file" Size="14" /><span>@doc</span></li> }
+                </ul>
+            }
+        </section>
+    </aside>
+</div>
