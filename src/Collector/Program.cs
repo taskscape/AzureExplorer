@@ -1,10 +1,10 @@
 using System.Text.Json;
-using AzureArchitecture.Downloader;
+using AzureArchitecture.Collector;
 using AzureArchitecture.Topology;
 
 if (args.Contains("--help") || args.Contains("-h"))
 {
-    Console.WriteLine("Usage: Downloader [--output <snapshot.json>] [--watch <seconds>] [--parallelism <1–16>]");
+    Console.WriteLine("Usage: Collector [--output <snapshot.json>] [--watch <seconds>] [--parallelism <1–16>]");
     return 0;
 }
 
@@ -44,18 +44,7 @@ try
         try
         {
             var snapshot = await collector.CollectAsync(stopping.Token);
-            Directory.CreateDirectory(Path.GetDirectoryName(output)!);
-            var temporary = output + "." + Guid.NewGuid().ToString("N") + ".tmp";
-            try
-            {
-                await using (var stream = File.Create(temporary))
-                    await JsonSerializer.SerializeAsync(stream, snapshot, Snapshot.Json, stopping.Token);
-                File.Move(temporary, output, overwrite: true);
-            }
-            finally
-            {
-                File.Delete(temporary);
-            }
+            await SnapshotFile.PublishAsync(output, snapshot, stopping.Token);
 
             Console.WriteLine($"[{snapshot.CapturedAt:u}] {snapshot.Resources.Count(r => !r.External)} resources, " +
                 $"{snapshot.Groups.Length} resource groups, {snapshot.Connections.Length} Azure links. Saved {output}");

@@ -3,7 +3,7 @@ using System.Diagnostics;
 using System.Text;
 using System.Text.Json;
 
-namespace AzureArchitecture.Downloader;
+namespace AzureArchitecture.Collector;
 
 internal sealed class AzureCli
 {

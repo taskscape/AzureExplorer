@@ -8,39 +8,47 @@ public partial class Home
     private const string SubscriptionScope = "Subscription scope";
     private static readonly StringComparer Ids = StringComparer.OrdinalIgnoreCase;
     private readonly CancellationTokenSource lifetime = new();
-    private IReadOnlyDictionary<string, AzureResource> byId = new Dictionary<string, AzureResource>(Ids);
-    private AzureResource[] Resources { get; set; } = [];
+    private IReadOnlyDictionary<string, TopologyResource> byId = new Dictionary<string, TopologyResource>(Ids);
+    private IReadOnlyDictionary<string, int> populatedGroups = new Dictionary<string, int>(Ids);
+    private IReadOnlyDictionary<string, DocumentGroup> documentGroups = new Dictionary<string, DocumentGroup>(Ids);
+    private IReadOnlyDictionary<string, DocumentResource> documentResources = new Dictionary<string, DocumentResource>(Ids);
+    private TopologyResource[] Resources { get; set; } = [];
     private ResourceGroup[] Groups { get; set; } = [];
-    private Connection[] Connections { get; set; } = [];
+    private Connection[] AzureLinks { get; set; } = [];
     private MapState State { get; set; } = MapState.Empty;
     private string? ScopeGroup { get; set; }
     private string? ScopeResource { get; set; }
     private string? Selection { get; set; }
     private string Query { get; set; } = "";
     private bool FlowOnly { get; set; }
+    private bool ShowDocumentation { get; set; } = true;
     private ExplorerView View { get; set; }
     private bool Inventory => View == ExplorerView.Inventory;
     private double Zoom { get; set; } = 1;
-    private int ResourceCount => Resources.Count(resource => !resource.External);
+    private int GroupCount => Groups.Count(group => !Same(group.Name, SubscriptionScope));
+    private int RelationshipCount => AzureLinks.Length + (ShowDocumentation ? State.Documentation.Links.Length : 0);
+    private bool HasTopology => State.Snapshot is not null || Groups.Length > 0;
 
     private string Title => ScopeResource is not null ? Find(ScopeResource)?.Name ?? "Resource"
         : ScopeGroup is not null ? GroupTitle(ScopeGroup)
         : View == ExplorerView.ResourceMap ? "Resource map" : Inventory ? "Resource inventory" : "Azure topology";
     private string Description => ScopeResource is not null ? "Composition, upstream dependencies and downstream data paths."
-        : ScopeGroup is not null ? "Resources in this group and their connections across the subscription."
-        : Inventory ? "Browse every Azure resource and open its composition."
+        : ScopeGroup is not null ? "Resources in this group and their connections across the topology."
+        : Inventory ? "Browse resources and open their connections."
         : View == ExplorerView.ResourceMap ? "Explore individual resources and their connections across all groups."
-        : "Explore resource groups, dependencies and data flows across your subscription.";
-    private bool CanAnalyse => State.Snapshot is not null && Store.ApiConfigured && State.Documents.Length > 0 &&
-        ResourceCount >= 2 && !State.Analysing;
-    private string SnapshotStatus => State.Snapshot is null ? "Waiting for snapshot"
+        : "Explore resource groups, dependencies and data flows.";
+    private string RefreshLabel => State.Capturing ? "Refreshing Azure…" : State.Analysing ? "Analysing documents…"
+        : State.Documents.Length > 0 ? "Refresh Azure & analyse documents" : "Refresh Azure";
+    private string SnapshotStatus => State.Capturing ? "Refreshing Azure" : State.Snapshot is null ? "Waiting for snapshot"
         : State.SnapshotNotice is null ? "Watching snapshot" : "Showing last capture";
 
-    private string DocumentationStatus => State.Analysing ? "Extracting relationships with OpenAI…"
+    private string DocumentationStatus => State.Analysing ? "Extracting groups, resources and relationships with OpenAI…"
         : State.Documents.Length == 0 ? "Add architecture files to the configured documentation folder."
-        : !Store.ApiConfigured ? "Set OPENAI_API_KEY to enable document analysis."
-        : State.Analysed ? $"{State.DocumentLinks.Length} documented relationship(s) in the current map."
-        : "Analyse the current files to add documented relationships.";
+        : !TopologyService.ApiConfigured ? "Set OPENAI_API_KEY to enable document analysis."
+        : State.Analysed ? $"{State.Documentation.Groups.Length} external group(s), " +
+            $"{State.Documentation.Resources.Length} external resource(s) and {State.Documentation.Links.Length} relationship(s) " +
+            (ShowDocumentation ? "in the current map." : "available when documentation is shown.")
+        : "Refresh Azure and analyse the current files to add documented topology.";
 
     protected override void OnInitialized()
     {
@@ -55,7 +63,7 @@ public partial class Home
         {
             while (await timer.WaitForNextTickAsync(cancellationToken))
             {
-                if (!ReferenceEquals(State, Store.Current))
+                if (!ReferenceEquals(State, TopologyService.Current))
                     await InvokeAsync(() =>
                     {
                         ReadState();
@@ -70,27 +78,48 @@ public partial class Home
 
     private void ReadState()
     {
-        State = Store.Current;
-        Resources = State.Snapshot?.Resources ?? [];
-        Connections = [..State.Snapshot?.Connections ?? [], ..State.DocumentLinks];
+        State = TopologyService.Current;
+        var overlay = ShowDocumentation ? State.Documentation : DocumentTopology.Empty;
+        documentGroups = overlay.Groups.ToDictionary(group => group.Key, Ids);
+        documentResources = overlay.Resources.ToDictionary(entry => entry.Resource.Id, Ids);
+        var snapshotResources = State.Snapshot?.Resources ?? [];
+        Resources = snapshotResources.Select(resource =>
+                documentResources.GetValueOrDefault(resource.Id)?.Resource ?? resource)
+            .Concat(overlay.Resources.Select(entry => entry.Resource))
+            .DistinctBy(resource => resource.Id, Ids).ToArray();
+        AzureLinks = State.Snapshot?.Connections.Where(link => link.Source == EvidenceSource.Azure).ToArray() ?? [];
         byId = Resources.ToDictionary(resource => resource.Id, Ids);
         var groupDefinitions = State.Snapshot?.Groups ?? [];
-        Groups = groupDefinitions.Concat(Resources.Where(resource => !resource.External)
+        var navigable = Resources.Where(resource => !resource.External || documentResources.ContainsKey(resource.Id)).ToArray();
+        populatedGroups = navigable.GroupBy(GroupKey, Ids).ToDictionary(group => group.Key, group => group.Count(), Ids);
+        Groups = groupDefinitions.Where(group => populatedGroups.ContainsKey(group.Name)).Concat(navigable
                 .Select(resource => new ResourceGroup(GroupKey(resource), resource.Location)))
-            .DistinctBy(group => group.Name, Ids).OrderBy(group => group.Name, Ids).ToArray();
+            .Concat(overlay.Groups.Select(group => new ResourceGroup(group.Key, "")))
+            .DistinctBy(group => group.Name, Ids).OrderBy(group => GroupTitle(group.Name), Ids).ToArray();
 
-        if (ScopeResource is not null && !byId.ContainsKey(ScopeResource))
-            ShowOverview();
-        else if (ScopeResource is null && ScopeGroup is not null && Groups.All(group => !Same(group.Name, ScopeGroup)) &&
+        if (ScopeResource is not null)
+        {
+            if (Find(ScopeResource) is { } focused)
+                ScopeGroup = GroupKey(focused);
+            else
+                ShowOverview();
+        }
+        else if (ScopeGroup is not null && Groups.All(group => !Same(group.Name, ScopeGroup)) &&
             Resources.All(resource => !Same(GroupKey(resource), ScopeGroup)))
             ShowOverview();
         if (Selection is not null && SelectedNode is null)
             Selection = null;
     }
 
-    private async Task Analyse()
+    private void SetDocumentation(bool visible)
     {
-        var work = Store.AnalyseAsync(automatic: false, lifetime.Token);
+        ShowDocumentation = visible;
+        ReadState();
+    }
+
+    private async Task Refresh()
+    {
+        var work = TopologyService.RefreshAndAnalyseAsync(lifetime.Token);
         ReadState();
         await work;
         ReadState();
@@ -123,12 +152,15 @@ public partial class Home
             nodes = nodes.Where(node => Contains(node.Name) || matchingGroups.Contains(node.Key)).ToList();
         }
 
-        var linkGroups = FilteredLinks()
-            .Where(link => Find(link.From) is not null && Find(link.To) is not null)
-            .SelectMany(link => new[] { GroupKey(Find(link.From)!), GroupKey(Find(link.To)!) })
-            .ToHashSet(Ids);
-        return Project(nodes.OrderByDescending(node => linkGroups.Contains(node.Key))
-            .ThenByDescending(node => node.Meta != "0 resources").ThenBy(node => node.Name, Ids),
+        var groupLinks = FilteredLinks().Select(link => (From: Find(link.From), To: Find(link.To)))
+            .Where(link => link.From is not null && link.To is not null)
+            .Select(link => (From: GroupKey(link.From!), To: GroupKey(link.To!))).ToArray();
+        var crossGroup = groupLinks.Where(link => !Same(link.From, link.To)).ToArray();
+        var crossSources = crossGroup.Select(link => link.From).ToHashSet(Ids);
+        var crossTargets = crossGroup.Select(link => link.To).ToHashSet(Ids);
+        var linkGroups = groupLinks.SelectMany(link => new[] { link.From, link.To }).ToHashSet(Ids);
+        return Project(nodes.OrderBy(node => crossSources.Contains(node.Key) ? 0 : crossTargets.Contains(node.Key) ? 1 : 2)
+            .ThenByDescending(node => linkGroups.Contains(node.Key)).ThenBy(node => node.Name, Ids),
             endpoint => Find(endpoint) is { } resource ? GroupKey(resource) : null);
     }
 
@@ -140,14 +172,14 @@ public partial class Home
         var roots = members.Where(resource => Same(partition[resource.Id], resource.Id));
         var related = FilteredLinks().Where(link => partition.ContainsKey(link.From) || partition.ContainsKey(link.To))
             .SelectMany(link => new[] { link.From, link.To }).Where(id => !partition.ContainsKey(id))
-            .Distinct(Ids).Select(Find).OfType<AzureResource>();
+            .Distinct(Ids).Select(Find).OfType<TopologyResource>();
         var matchedRoots = members.Where(Matches).Select(resource => partition[resource.Id]).ToHashSet(Ids);
         var nodes = roots.Where(resource => matchedRoots.Contains(resource.Id))
             .OrderBy(resource => resource.Name, Ids).Concat(related.Where(Matches).OrderBy(resource => resource.Name, Ids));
         return Project(nodes.Select(ResourceNode), endpoint => partition.GetValueOrDefault(endpoint, endpoint));
     }
 
-    private MapLayout BuildResourceMap(AzureResource root)
+    private MapLayout BuildResourceMap(TopologyResource root)
     {
         var prefix = root.Id + "/";
         var children = Resources.Where(resource => resource.Id.StartsWith(prefix, StringComparison.OrdinalIgnoreCase)).ToArray();
@@ -163,7 +195,7 @@ public partial class Home
         var immediate = children.Where(resource => Same(partition[resource.Id], resource.Id));
         var related = FilteredLinks().Where(link => ids.Contains(link.From) || ids.Contains(link.To))
             .SelectMany(link => new[] { link.From, link.To }).Where(id => !ids.Contains(id))
-            .Distinct(Ids).Select(Find).OfType<AzureResource>();
+            .Distinct(Ids).Select(Find).OfType<TopologyResource>();
         var matchedChildren = children.Where(Matches).Select(resource => partition[resource.Id]).ToHashSet(Ids);
         var nodes = new[] { root }.Concat(immediate.Where(resource => matchedChildren.Contains(resource.Id))
                 .OrderBy(resource => resource.Name, Ids))
@@ -178,14 +210,13 @@ public partial class Home
         var links = FilteredLinks().Select(link => (From: endpoint(link.From), To: endpoint(link.To), Link: link))
             .Where(entry => entry.From is not null && entry.To is not null && keys.Contains(entry.From) && keys.Contains(entry.To))
             .GroupBy(entry => (entry.From!.ToUpperInvariant(), entry.To!.ToUpperInvariant(),
-                entry.Link.Source == EvidenceSource.Documentation ? "documented"
-                    : entry.Link.Kind == ConnectionKind.DataFlow ? "flow" : "azure"))
+                entry.Link.Source, entry.Link.Kind))
             .Select(group => new MapEdge(group.First().From!, group.First().To!, group.Select(entry => entry.Link).ToArray()))
             .ToArray();
         return new MapLayout(visible, links);
     }
 
-    private AzureResource AncestorInGroup(AzureResource resource, string group)
+    private TopologyResource AncestorInGroup(TopologyResource resource, string group)
     {
         while (Find(resource.ParentId) is { } parent && Same(GroupKey(parent), group))
             resource = parent;
@@ -218,34 +249,61 @@ public partial class Home
     private MapNode GroupNode(ResourceGroup group)
     {
         var count = Resources.Count(resource => Same(GroupKey(resource), group.Name));
-        return new MapNode(group.Name, GroupTitle(group.Name), group.Location.Length == 0 ? "Azure scope" : group.Location,
-            "groups", "Resource group", $"{count} {(count == 1 ? "resource" : "resources")}", Group: group.Name);
+        var total = $"{count} {(count == 1 ? "resource" : "resources")}";
+        if (documentGroups.GetValueOrDefault(group.Name) is { } documented)
+        {
+            var scope = Guid.TryParse(documented.Scope, out _) ? $"Subscription {documented.Scope}" : documented.Scope;
+            return new MapNode(group.Name, documented.Name, scope.Length == 0 ? "Documented systems" : scope,
+                "groups", "External group", total, Group: group.Name);
+        }
+
+        var subscription = Same(group.Name, SubscriptionScope);
+        return new MapNode(group.Name, GroupTitle(group.Name),
+            subscription ? "Subscription-level resources" : group.Location.Length == 0 ? "Azure scope" : group.Location,
+            "groups", subscription ? "Subscription scope" : "Resource group",
+            total, Group: group.Name);
     }
 
-    private MapNode ResourceNode(AzureResource resource)
+    private MapNode ResourceNode(TopologyResource resource)
     {
         var children = Resources.Count(candidate => Same(candidate.ParentId, resource.Id));
+        var documented = documentResources.ContainsKey(resource.Id);
         return new MapNode(resource.Id, resource.Name, resource.Service, ResourceIcon.For(resource.Type),
-            resource.External ? "Referenced" : Find(resource.ParentId) is not null ? "Child resource" : GroupTitle(GroupKey(resource)),
+            documented ? "Documented external" : resource.External ? "Referenced" :
+                Find(resource.ParentId) is not null ? "Child resource" : GroupTitle(GroupKey(resource)),
             children == 0 ? "" : $"{children} {(children == 1 ? "child" : "children")}", resource);
     }
 
-    private IEnumerable<Connection> FilteredLinks() =>
-        FlowOnly ? Connections.Where(link => link.Kind == ConnectionKind.DataFlow) : Connections;
+    private DocumentEvidence? NodeEvidence(MapNode node) => node.Group is { } group
+        ? documentGroups.GetValueOrDefault(group)?.Evidence
+        : documentResources.GetValueOrDefault(node.Key)?.Evidence;
 
-    private bool Matches(AzureResource resource) => Contains(resource.Name) || Contains(resource.Type) || Contains(GroupTitle(GroupKey(resource)));
-    private bool Contains(string value) => value.Contains(Query.Trim(), StringComparison.OrdinalIgnoreCase);
-    private AzureResource? Find(string? id) => id is not null ? byId.GetValueOrDefault(id) : null;
-    private static bool Same(string? left, string? right) => Ids.Equals(left, right);
-    private string GroupKey(AzureResource resource)
+    private string ResourceSource(TopologyResource resource) => documentResources.ContainsKey(resource.Id)
+        ? "Documentation (external)" : resource.External ? "Azure reference" : "Azure inventory";
+
+    private IEnumerable<Connection> FilteredLinks()
     {
+        var links = ShowDocumentation ? AzureLinks.Concat(State.Documentation.Links) : AzureLinks;
+        return FlowOnly ? links.Where(link => link.Kind == ConnectionKind.DataFlow) : links;
+    }
+
+    private bool Matches(TopologyResource resource) => Contains(resource.Name) || Contains(resource.Type) ||
+        Contains(GroupTitle(resource.Group)) || (resource.External && Contains(GroupTitle(GroupKey(resource))));
+    private bool Contains(string value) => value.Contains(Query.Trim(), StringComparison.OrdinalIgnoreCase);
+    private TopologyResource? Find(string? id) => id is not null ? byId.GetValueOrDefault(id) : null;
+    private static bool Same(string? left, string? right) => Ids.Equals(left, right);
+    private string GroupKey(TopologyResource resource)
+    {
+        if (documentResources.ContainsKey(resource.Id))
+            return resource.Group;
         if (resource.External && State.Snapshot is { } snapshot &&
             !resource.Id.StartsWith("/subscriptions/" + snapshot.SubscriptionId + "/", StringComparison.OrdinalIgnoreCase))
             return "External subscription";
         return resource.Group.Length > 0 ? resource.Group : SubscriptionScope;
     }
 
-    private static string GroupTitle(string group) => group.Length == 0 ? SubscriptionScope : group;
+    private string GroupTitle(string group) => documentGroups.GetValueOrDefault(group)?.Name ??
+        (group.Length == 0 ? SubscriptionScope : group);
     private static string KindLabel(Connection link) => link.Kind switch
     {
         ConnectionKind.DataFlow => link.Source == EvidenceSource.Documentation ? "Documented flow" : "Configured data path",

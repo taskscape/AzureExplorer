@@ -5,27 +5,35 @@ using AzureArchitecture.Topology;
 namespace AzureArchitecture.Visualiser.Services;
 
 internal sealed record MapState(
-    Snapshot? Snapshot, Connection[] DocumentLinks, string[] Documents, string? SnapshotNotice,
+    AzureSnapshot? Snapshot, DocumentTopology Documentation, string[] Documents, string? SnapshotNotice,
     string? DocumentationNotice, string? AnalysisNotice, bool Analysing, bool Analysed)
 {
-    public static MapState Empty { get; } = new(null, [], [], null, null, null, false, false);
+    public static MapState Empty { get; } = new(null, DocumentTopology.Empty, [], null, null, null, false, false);
+    public bool Capturing { get; init; }
+    public string? CaptureNotice { get; init; }
 }
 
-internal sealed class ArchitectureStore : BackgroundService
+internal delegate Task<AzureSnapshot> CaptureAzureSnapshot(CancellationToken cancellationToken);
+
+internal sealed class TopologyRefreshService : BackgroundService
 {
-    private readonly OpenAiArchitecture analyser;
+    private readonly OpenAiTopologyExtractor analyser;
+    private readonly CaptureAzureSnapshot capture;
     private readonly bool autoAnalyse;
     private readonly TimeSpan interval;
     private readonly object sync = new();
-    private readonly Dictionary<string, Connection[]> cache = new();
+    private readonly SemaphoreSlim readGate = new(1);
+    private readonly Dictionary<string, DocumentTopology> cache = new();
     private (DateTime Timestamp, long Size)? snapshotStamp;
     private SourceData? input;
     private string? attempted;
     private MapState current = MapState.Empty;
 
-    public ArchitectureStore(IConfiguration configuration, IWebHostEnvironment environment, OpenAiArchitecture analyser)
+    public TopologyRefreshService(IConfiguration configuration, IWebHostEnvironment environment,
+        OpenAiTopologyExtractor analyser, CaptureAzureSnapshot capture)
     {
         this.analyser = analyser;
+        this.capture = capture;
         var repository = new DirectoryInfo(environment.ContentRootPath);
         while (repository is not null && !File.Exists(Path.Combine(repository.FullName, "AzureArchitecture.sln")))
             repository = repository.Parent;
@@ -56,6 +64,19 @@ internal sealed class ArchitectureStore : BackgroundService
 
     private async Task RefreshAsync(CancellationToken cancellationToken)
     {
+        await readGate.WaitAsync(cancellationToken);
+        try
+        {
+            await ReadSourcesAsync(cancellationToken);
+        }
+        finally
+        {
+            readGate.Release();
+        }
+    }
+
+    private async Task ReadSourcesAsync(CancellationToken cancellationToken)
+    {
         var snapshot = Current.Snapshot;
         string? snapshotNotice = null;
         string? documentNotice = null;
@@ -66,13 +87,13 @@ internal sealed class ArchitectureStore : BackgroundService
             if (!file.Exists)
             {
                 snapshotStamp = null;
-                snapshotNotice = "Waiting for the downloader to publish a snapshot.";
+                snapshotNotice = "Waiting for the collector to publish a snapshot.";
             }
             else if (snapshotStamp != (file.LastWriteTimeUtc, file.Length))
             {
                 await using var stream = new FileStream(SnapshotPath, FileMode.Open, FileAccess.Read,
                     FileShare.ReadWrite | FileShare.Delete, 4096, useAsync: true);
-                var candidate = await JsonSerializer.DeserializeAsync<Snapshot>(stream, Snapshot.Json, cancellationToken);
+                var candidate = await JsonSerializer.DeserializeAsync<AzureSnapshot>(stream, AzureSnapshot.Json, cancellationToken);
                 if (!Valid(candidate))
                     throw new InvalidDataException("Unsupported snapshot.");
                 snapshot = candidate;
@@ -86,17 +107,17 @@ internal sealed class ArchitectureStore : BackgroundService
 
         try
         {
-            (documents, documentNotice) = await Documentation.ReadAsync(DocumentationPath, cancellationToken);
+            (documents, documentNotice) = await ArchitectureDocumentReader.ReadAsync(DocumentationPath, cancellationToken);
         }
         catch (Exception error) when (error is IOException or UnauthorizedAccessException)
         {
             documentNotice = "The documentation folder could not be read.";
         }
 
-        var resources = snapshot?.Resources.Where(r => !r.External).ToArray() ?? [];
-        var catalog = resources.Select(resource => new { resource.Id, resource.Name, resource.Type, resource.Group, resource.ParentId });
-        var catalogHash = Hash(new { analyser.Model, Resources = catalog });
-        var next = new SourceData(Hash(new { catalogHash, documents }), catalogHash, resources, documents);
+        var resources = snapshot?.Resources ?? [];
+        var subscriptionId = snapshot?.SubscriptionId;
+        var catalogHash = Hash(new { analyser.Model, subscriptionId, resources });
+        var next = new SourceData(Hash(new { catalogHash, documents }), catalogHash, resources, subscriptionId, documents);
         lock (sync)
         {
             var previous = input;
@@ -107,22 +128,64 @@ internal sealed class ArchitectureStore : BackgroundService
             current = current with
             {
                 Snapshot = snapshot,
+                CaptureNotice = ReferenceEquals(snapshot, current.Snapshot) ? current.CaptureNotice : null,
                 SnapshotNotice = snapshotNotice,
                 DocumentationNotice = documentNotice,
                 Documents = documents.Select(d => d.Name).ToArray(),
-                DocumentLinks = same ? current.DocumentLinks : [],
+                Documentation = same ? current.Documentation : DocumentTopology.Empty,
                 AnalysisNotice = same ? current.AnalysisNotice : null,
                 Analysed = same && current.Analysed
             };
         }
     }
 
-    public async Task AnalyseAsync(bool automatic, CancellationToken cancellationToken)
+    public async Task RefreshAndAnalyseAsync(CancellationToken cancellationToken)
+    {
+        lock (sync)
+        {
+            if (current.Capturing || current.Analysing)
+                return;
+            current = current with { Capturing = true, CaptureNotice = null };
+        }
+
+        try
+        {
+            try
+            {
+                var snapshot = await capture(cancellationToken);
+                await SnapshotFile.PublishAsync(SnapshotPath, snapshot, cancellationToken);
+            }
+            catch (Exception error) when (error is IOException or UnauthorizedAccessException or JsonException or InvalidOperationException)
+            {
+                lock (sync)
+                    current = current with { CaptureNotice = "Azure refresh failed. Check Azure CLI sign-in, subscription permissions and the snapshot path." };
+            }
+            await RefreshAsync(cancellationToken);
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            FinishCapture("Azure refresh cancelled.");
+            return;
+        }
+        await AnalyseAsync(automatic: false, cancellationToken);
+    }
+
+    private void FinishCapture(string notice)
+    {
+        lock (sync)
+            current = current with { Capturing = false, CaptureNotice = notice };
+    }
+
+    private async Task AnalyseAsync(bool automatic, CancellationToken cancellationToken)
     {
         SourceData data;
         lock (sync)
         {
-            if (input is null || current.Analysing || !ApiConfigured || input.Resources.Length < 2 ||
+            if (automatic && current.Capturing)
+                return;
+            if (!automatic)
+                current = current with { Capturing = false };
+            if (input is null || current.Analysing || !ApiConfigured ||
                 input.Documents.Length == 0 || automatic && attempted == input.Fingerprint)
                 return;
             data = input;
@@ -130,21 +193,21 @@ internal sealed class ArchitectureStore : BackgroundService
             current = current with { Analysing = true, AnalysisNotice = null };
         }
 
-        var result = new List<Connection>();
+        var results = new List<DocumentTopology>();
         string? errorNotice = null;
         try
         {
             foreach (var document in data.Documents)
             {
                 var hash = Hash(new { data.Catalog, document });
-                if (!cache.TryGetValue(hash, out var links))
+                if (!automatic || !cache.TryGetValue(hash, out var topology))
                 {
-                    links = await analyser.AnalyseAsync(document, data.Resources, cancellationToken);
+                    topology = await analyser.AnalyseAsync(document, data.Resources, data.SubscriptionId, cancellationToken);
                     if (cache.Count >= 256)
                         cache.Clear();
-                    cache[hash] = links;
+                    cache[hash] = topology;
                 }
-                result.AddRange(links);
+                results.Add(topology);
             }
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
@@ -166,14 +229,14 @@ internal sealed class ArchitectureStore : BackgroundService
             {
                 current = current with { Analysing = false };
                 if (input?.Fingerprint == data.Fingerprint)
-                    current = current with { DocumentLinks = result.ToArray(), AnalysisNotice = errorNotice, Analysed = errorNotice is null };
+                    current = current with { Documentation = DocumentTopology.Merge(results), AnalysisNotice = errorNotice, Analysed = errorNotice is null };
             }
         }
     }
 
-    private static bool Valid(Snapshot? value)
+    private static bool Valid(AzureSnapshot? value)
     {
-        if (value is not { Version: Snapshot.CurrentVersion, Resources: not null, Groups: not null, Connections: not null, Notices: not null } ||
+        if (value is not { Version: AzureSnapshot.CurrentVersion, Resources: not null, Groups: not null, Connections: not null, Notices: not null } ||
             value.CapturedAt == default || string.IsNullOrWhiteSpace(value.Subscription))
             return false;
 
@@ -188,5 +251,6 @@ internal sealed class ArchitectureStore : BackgroundService
 
     private static string Hash<T>(T input) => Convert.ToHexString(SHA256.HashData(JsonSerializer.SerializeToUtf8Bytes(input)));
 
-    private sealed record SourceData(string Fingerprint, string Catalog, AzureResource[] Resources, ArchitectureDocument[] Documents);
+    private sealed record SourceData(string Fingerprint, string Catalog, TopologyResource[] Resources, string? SubscriptionId,
+        ArchitectureDocument[] Documents);
 }

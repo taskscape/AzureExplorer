@@ -5,9 +5,9 @@ VisualStudioVersion = 17.0.31903.59
 MinimumVisualStudioVersion = 10.0.40219.1
 Project("{2150E333-8FDC-42A3-9474-1A3956D46DE8}") = "src", "src", "{827E0CD3-B72D-47B6-A68D-7590B98EB39B}"
 EndProject
-Project("{2150E333-8FDC-42A3-9474-1A3956D46DE8}") = "Downloader", "Downloader", "{F9A69536-F2ED-8691-6393-AD468E3A3D2D}"
+Project("{2150E333-8FDC-42A3-9474-1A3956D46DE8}") = "Collector", "Collector", "{F9A69536-F2ED-8691-6393-AD468E3A3D2D}"
 EndProject
-Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "AzureArchitecture.Downloader", "src\Downloader\AzureArchitecture.Downloader.csproj", "{D9F233B4-4557-4732-A65F-520DB940B82A}"
+Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "AzureArchitecture.Collector", "src\Collector\AzureArchitecture.Collector.csproj", "{D9F233B4-4557-4732-A65F-520DB940B82A}"
 EndProject
 Project("{2150E333-8FDC-42A3-9474-1A3956D46DE8}") = "Visualiser", "Visualiser", "{EA3E279F-9A7F-75E5-8089-C88674DDC871}"
 EndProject

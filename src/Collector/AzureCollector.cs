@@ -3,11 +3,19 @@ using System.Runtime.CompilerServices;
 using System.Text.Json;
 using AzureArchitecture.Topology;
 
-namespace AzureArchitecture.Downloader;
+namespace AzureArchitecture.Collector;
 
 internal sealed class AzureCollector(AzureCli cli, int parallelism)
 {
     private static readonly StringComparer Ids = StringComparer.OrdinalIgnoreCase;
+    private static readonly (string Type, string Version, string? Filter)[] SubscriptionCollections =
+    [
+        ("Microsoft.Authorization/roleAssignments", "2022-04-01", "atScope()"),
+        ("Microsoft.Authorization/policyAssignments", "2025-03-01", "atExactScope()"),
+        ("Microsoft.Consumption/budgets", "2024-08-01", null),
+        ("Microsoft.Insights/diagnosticSettings", "2021-05-01-preview", null)
+    ];
+
     private static readonly IReadOnlyDictionary<string, string[]> ChildCollections =
         new Dictionary<string, string[]>(Ids)
         {
@@ -34,7 +42,7 @@ internal sealed class AzureCollector(AzureCli cli, int parallelism)
             ["Microsoft.App/containerApps"] = ["revisions"]
         };
 
-    public async Task<Snapshot> CollectAsync(CancellationToken cancellationToken)
+    public async Task<AzureSnapshot> CollectAsync(CancellationToken cancellationToken)
     {
         var account = await cli.ReadAsync(cancellationToken, "account", "show");
         var subscriptionId = GetString(account, "id");
@@ -86,11 +94,31 @@ internal sealed class AzureCollector(AzureCli cli, int parallelism)
             }
         });
 
+        await Parallel.ForEachAsync(SubscriptionCollections, options, async (collection, token) =>
+        {
+            var path = $"/subscriptions/{subscriptionId}/providers/{collection.Type}";
+            var prefix = path + "/";
+            try
+            {
+                await foreach (var item in ReadCollectionAsync(path, collection.Version, subscriptionId, token, collection.Filter))
+                {
+                    // Authorization endpoints can return inherited assignments. The ID identifies the owning scope.
+                    if (TryResource(item, out var resource) && resource.Id.StartsWith(prefix, StringComparison.OrdinalIgnoreCase) &&
+                        resource.Id.AsSpan(prefix.Length).IndexOf('/') < 0)
+                        details[resource.Id] = item;
+                }
+            }
+            catch (InvalidOperationException)
+            {
+                notices.Add($"Subscription-scope collection unavailable or incomplete for {collection.Type}.");
+            }
+        });
+
         var expanded = new HashSet<string>(Ids);
         while (true)
         {
             var pending = details.Values.Select(item => TryResource(item, out var resource) ? resource : null)
-                .OfType<AzureResource>().Where(r => ChildCollections.ContainsKey(r.Type) && expanded.Add(r.Id)).ToArray();
+                .OfType<TopologyResource>().Where(r => ChildCollections.ContainsKey(r.Type) && expanded.Add(r.Id)).ToArray();
             if (pending.Length == 0)
                 break;
 
@@ -145,7 +173,7 @@ internal sealed class AzureCollector(AzureCli cli, int parallelism)
         return result;
     }
 
-    private async Task ReadChildrenAsync(AzureResource parent, string collection, string version,
+    private async Task ReadChildrenAsync(TopologyResource parent, string collection, string version,
         string subscription, ConcurrentDictionary<string, JsonElement> details, CancellationToken cancellationToken)
     {
         await foreach (var child in ReadCollectionAsync(parent.Id + "/" + collection, version, subscription, cancellationToken))
@@ -173,10 +201,12 @@ internal sealed class AzureCollector(AzureCli cli, int parallelism)
     }
 
     private async IAsyncEnumerable<JsonElement> ReadCollectionAsync(string armPath, string version,
-        string subscription, [EnumeratorCancellation] CancellationToken cancellationToken)
+        string subscription, [EnumeratorCancellation] CancellationToken cancellationToken, string? filter = null)
     {
         var path = string.Join('/', armPath.Split('/').Select(Uri.EscapeDataString));
         string? next = path + "?api-version=" + Uri.EscapeDataString(version);
+        if (filter is not null)
+            next += "&%24filter=" + Uri.EscapeDataString(filter);
         var pages = new HashSet<string>(StringComparer.Ordinal);
         while (next is not null)
         {
@@ -194,17 +224,20 @@ internal sealed class AzureCollector(AzureCli cli, int parallelism)
             next = null;
             if (link.Length == 0)
                 continue;
-            if (!Uri.TryCreate(link, UriKind.Absolute, out var continuation) ||
-                !Uri.UnescapeDataString(continuation.AbsolutePath).Equals(Uri.UnescapeDataString(path), StringComparison.OrdinalIgnoreCase))
+            // Keep continuation requests on the same ARM collection, using the CLI's configured cloud.
+            var relative = Uri.TryCreate(link, UriKind.Absolute, out var continuation) && continuation.Scheme is "https" or "http"
+                ? continuation.PathAndQuery
+                : link;
+            if (!Uri.UnescapeDataString(relative.Split('?', 2)[0]).Equals(Uri.UnescapeDataString(path), StringComparison.OrdinalIgnoreCase))
                 throw new InvalidOperationException("Unexpected ARM continuation URL.");
-            next = continuation.PathAndQuery;
+            next = relative;
         }
     }
 
-    private static Snapshot Project(string subscription, string subscriptionId, ResourceGroup[] groups,
+    private static AzureSnapshot Project(string subscription, string subscriptionId, ResourceGroup[] groups,
         IEnumerable<JsonElement> details, IEnumerable<string> notices)
     {
-        var resources = new Dictionary<string, AzureResource>(Ids);
+        var resources = new Dictionary<string, TopologyResource>(Ids);
         var connections = new List<Connection>();
         var inventory = details.Select(item => (Item: item, Resource: TryResource(item, out var r) ? r : null))
             .Where(entry => entry.Resource is not null).ToArray();
@@ -230,13 +263,13 @@ internal sealed class AzureCollector(AzureCli cli, int parallelism)
             .GroupBy(c => (From: c.From.ToUpperInvariant(), To: c.To.ToUpperInvariant(), c.Kind, c.Channel, c.Evidence))
             .Select(group => group.First()).OrderBy(c => c.From, Ids).ThenBy(c => c.To, Ids)
             .ThenBy(c => c.Evidence, StringComparer.Ordinal).ToArray();
-        return new Snapshot(Snapshot.CurrentVersion, DateTimeOffset.UtcNow, subscription, subscriptionId, groups,
+        return new AzureSnapshot(AzureSnapshot.CurrentVersion, DateTimeOffset.UtcNow, subscription, subscriptionId, groups,
             resources.Values.OrderBy(r => r.Id, Ids).ToArray(), projected,
             notices.Distinct().Order(StringComparer.Ordinal).ToArray());
     }
 
-    private static void Walk(JsonElement value, AzureResource owner, string path,
-        Dictionary<string, AzureResource> resources, List<Connection> connections)
+    private static void Walk(JsonElement value, TopologyResource owner, string path,
+        Dictionary<string, TopologyResource> resources, List<Connection> connections)
     {
         switch (value.ValueKind)
         {
@@ -274,7 +307,7 @@ internal sealed class AzureCollector(AzureCli cli, int parallelism)
         new[] { "password", "secret", "connectionString", "credential", "appSettings", "environmentVariables", "token" }
             .Any(fragment => name.Contains(fragment, StringComparison.OrdinalIgnoreCase));
 
-    private static void AddReference(AzureResource from, string value, string path, List<Connection> connections)
+    private static void AddReference(TopologyResource from, string value, string path, List<Connection> connections)
     {
         if (!ArmId.TryParse(value, out var to) || Ids.Equals(from.Id, to.Id) || Ids.Equals(from.ParentId, to.Id) ||
             // These collections are reverse references from network objects to their consumers.
@@ -283,11 +316,23 @@ internal sealed class AzureCollector(AzureCli cli, int parallelism)
             return;
 
         var key = path.ToLowerInvariant();
+        var diagnostics = Ids.Equals(from.Type, "Microsoft.Insights/diagnosticSettings");
         var (kind, channel) = key switch
         {
             "properties.workspaceresourceid"
                 when from.Type.Equals("Microsoft.Insights/components", StringComparison.OrdinalIgnoreCase)
                 => (ConnectionKind.DataFlow, "Application telemetry → Log Analytics"),
+            "properties.workspaceid" when diagnostics => (ConnectionKind.DataFlow, "Diagnostic logs → Log Analytics"),
+            "properties.storageaccountid" when diagnostics => (ConnectionKind.DataFlow, "Diagnostic logs → Azure Storage"),
+            "properties.eventhubauthorizationruleid" when diagnostics
+                => (ConnectionKind.Dependency, "Diagnostic Event Hubs authorization rule"),
+            "properties.servicebusruleid" when diagnostics
+                => (ConnectionKind.Dependency, "Diagnostic messaging authorization rule"),
+            "properties.marketplacepartnerid" when diagnostics => (ConnectionKind.DataFlow, "Diagnostic logs → Marketplace partner"),
+            "properties.roledefinitionid" when Ids.Equals(from.Type, "Microsoft.Authorization/roleAssignments")
+                => (ConnectionKind.Dependency, "Assigned role definition"),
+            "properties.policydefinitionid" when Ids.Equals(from.Type, "Microsoft.Authorization/policyAssignments")
+                => (ConnectionKind.Dependency, "Assigned policy definition"),
             "properties.linkeddomains[]" => (ConnectionKind.Dependency, "Linked email domain"),
             "properties.serverfarmid" => (ConnectionKind.Dependency, "App Service hosting"),
             "properties.environmentid" or "properties.managedenvironmentid" => (ConnectionKind.Dependency, "Container Apps hosting"),
@@ -309,7 +354,7 @@ internal sealed class AzureCollector(AzureCli cli, int parallelism)
         connections.Add(new Connection(from.Id, to.Id, kind, channel, EvidenceSource.Azure, path));
     }
 
-    private static bool TryResource(JsonElement item, out AzureResource resource)
+    private static bool TryResource(JsonElement item, out TopologyResource resource)
     {
         if (!ArmId.TryParse(GetString(item, "id"), out resource))
             return false;

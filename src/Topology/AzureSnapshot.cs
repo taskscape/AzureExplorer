@@ -3,9 +3,9 @@ using System.Text.Json.Serialization;
 
 namespace AzureArchitecture.Topology;
 
-public sealed record Snapshot(
+public sealed record AzureSnapshot(
     int Version, DateTimeOffset CapturedAt, string Subscription, string SubscriptionId,
-    ResourceGroup[] Groups, AzureResource[] Resources, Connection[] Connections, string[] Notices)
+    ResourceGroup[] Groups, TopologyResource[] Resources, Connection[] Connections, string[] Notices)
 {
     public const int CurrentVersion = 1;
     public static JsonSerializerOptions Json { get; } = new(JsonSerializerDefaults.Web)
@@ -17,7 +17,7 @@ public sealed record Snapshot(
 
 public sealed record ResourceGroup(string Name, string Location);
 
-public sealed record AzureResource(
+public sealed record TopologyResource(
     string Id, string Name, string Type, string Group, string Location,
     string? ParentId, string? Kind, string? Sku, bool External = false)
 {
@@ -33,9 +33,12 @@ public sealed record Connection(
 
 public static class ArmId
 {
-    public static bool TryParse(string value, out AzureResource resource)
+    public static bool TryParse(string value, out TopologyResource resource)
     {
         resource = null!;
+        if (value.StartsWith("subscriptions/", StringComparison.OrdinalIgnoreCase))
+            value = "/" + value;
+
         var parts = value.TrimEnd('/').Split('/');
         if (parts.Length < 6 || parts[0].Length != 0 ||
             !parts[1].Equals("subscriptions", StringComparison.OrdinalIgnoreCase) ||
@@ -44,6 +47,12 @@ public static class ArmId
 
         var groupScoped = parts[3].Equals("resourceGroups", StringComparison.OrdinalIgnoreCase);
         var provider = groupScoped ? 5 : 3;
+        // Subscription diagnostic settings can return this legacy namespace from the Monitor API.
+        if (!groupScoped && parts.Length == 7 &&
+            parts[4].Equals("TopologyResourceManager", StringComparison.OrdinalIgnoreCase) &&
+            parts[5].Equals("diagnosticSettings", StringComparison.OrdinalIgnoreCase))
+            parts[4] = "Microsoft.Insights";
+
         if (!IsProvider(parts, provider) || (parts.Length - provider - 2) % 2 != 0)
             return false;
 
@@ -68,7 +77,7 @@ public static class ArmId
         else if (provider > 5)
             parent = string.Join('/', parts[..provider]);
 
-        resource = new AzureResource(string.Join('/', parts), parts[^1], type, group, "", parent, null, null);
+        resource = new TopologyResource(string.Join('/', parts), parts[^1], type, group, "", parent, null, null);
         return true;
     }
 

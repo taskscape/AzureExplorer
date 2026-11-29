@@ -6,7 +6,7 @@ namespace AzureArchitecture.Visualiser.Services;
 
 internal sealed record ArchitectureDocument(string Name, string Text);
 
-internal static class Documentation
+internal static class ArchitectureDocumentReader
 {
     private static readonly HashSet<string> Extensions = new(StringComparer.OrdinalIgnoreCase)
     {

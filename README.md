@@ -11,10 +11,10 @@ az account show --query "{subscription:name, default:isDefault}" --output table
 dotnet build AzureArchitecture.sln
 ~~~
 
-From the repository root, run the downloader in one terminal. Omit `--watch 60` for a single capture. The next capture starts 60 seconds after the preceding attempt finishes.
+From the repository root, run the collector in one terminal. Omit `--watch 60` for a single capture. The next capture starts 60 seconds after the preceding attempt finishes.
 
 ~~~powershell
-dotnet run --project src/Downloader -- --output data/snapshot.json --watch 60
+dotnet run --project src/Collector -- --output data/snapshot.json --watch 60
 ~~~
 
 Run the visualiser in another terminal. Open [Azure Topology](http://localhost:5164/).
@@ -23,14 +23,17 @@ Run the visualiser in another terminal. Open [Azure Topology](http://localhost:5
 dotnet run --project src/Visualiser --no-launch-profile
 ~~~
 
-The browser refreshes when the snapshot changes. The capture time is shown in the sidebar. If a later capture is unavailable or invalid, the visualiser keeps the last usable capture in memory and shows its status. The downloader writes successful captures atomically and pins each collection pass to the subscription it resolved at the start.
+The browser refreshes when the snapshot changes. The capture time is shown in the sidebar. If a later capture is unavailable or invalid, the visualiser keeps the last usable capture in memory and shows its status. The collector writes successful captures atomically and pins each collection pass to the subscription it resolved at the start.
 
 ## Explore the map
 
+- Use the sun or moon button in the header to switch themes. The visualiser starts in dark mode and remembers your choice in the browser.
 - Select a resource group to inspect its connections. Use its open button or the sidebar to see individual resources and cross-group peers.
 - Open a resource to see its child resources and the links into and out of that composition. Open a child or an endpoint to continue exploring.
 - Use **Resource map** to show every identified resource and its directed relationships on one chart.
-- Use **All resources** to search the full inventory, including child resources and referenced resources that Azure did not return directly.
+- The overview shows populated Azure resource groups and groups identified in documentation. Names wrap in chart cards, and each arrow has a relationship label.
+- **Subscription scope** shows resources owned directly by the subscription. The collector lists role assignments, policy assignments, budgets and diagnostic settings through Azure CLI. Capture notices identify any subscription collections that could not be read completely.
+- Use **All resources** to search the full inventory, including child resources, Azure references and documented external systems.
 - The arrow points from dependent to dependency for a dependency, from sender to receiver for a flow, and from the containing property to its target for a generic reference. The inspector gives the exact Azure property or a cited document excerpt. **Data flow only** filters out dependencies and generic references.
 
 The collector reads the ARM inventory, provider resource details, embedded children and selected child collections. It includes explicit ARM IDs, known configurations such as Application Insights to Log Analytics, and external ARM references. Child coverage depends on the resource provider. The collector lists additional children for supported Azure Web, SQL, Storage, Service Bus, Event Hubs, Cosmos DB, Azure AI Services, Communication Services, Virtual Network, Front Door and Container Apps resource types. The map reflects configuration and documentation. Request traces, traffic volume, data-plane objects and application-level calls without supporting evidence require additional data sources.
@@ -39,7 +42,13 @@ The collector reads the ARM inventory, provider resource details, embedded child
 
 Put documents in `data/documentation` or set a different folder. The reader searches subdirectories and accepts plain text, Markdown, reStructuredText, AsciiDoc, JSON, YAML, XML, CSV, Bicep, Terraform, Mermaid, PlantUML and Word documents. Word extraction uses the text in the main body. Files over 256 KiB and files beyond the first 100 supported readable documents are skipped. Use resource names, ARM IDs or group names in the documentation to help match the right endpoints.
 
-Make `OPENAI_API_KEY` available to the visualiser process through your environment or secret manager, then click **Analyse documents**. This sends excerpts and a shortlist of resource names, types, groups and parent names to the OpenAI Responses API. Only place documentation approved for this processing in the configured folder. The analyser accepts links whose endpoints match the snapshot and whose evidence is a verbatim excerpt. It labels each link with its source document and caches results in memory. Changing the relevant resource inventory or documentation invalidates stale links. If analysis fails, the Azure map stays usable and the visualiser reports the failure.
+Make `OPENAI_API_KEY` available to the visualiser process through your environment or secret manager, then click **Refresh Azure & analyse documents**. The visualiser uses Azure CLI under its own process account to capture the default subscription and publish it to the configured snapshot path. If capture fails, document analysis uses the last available snapshot or runs with an empty Azure inventory. Analysis sends excerpts, the selected subscription ID and a shortlist of Azure resource details, including ARM IDs, to the OpenAI Responses API. Only place documentation approved for this processing in the configured folder.
+
+Documents can identify named groups and systems in other subscriptions, on-premises networks, other clouds and SaaS platforms. Include the system name and its scope or group, and describe what depends on it or which way data moves. For example, “The Azure app `orders-api` sends shipment events to `Dispatch Gateway` in the on-premises `Warehouse Systems` group.” External systems with no stated group appear under **External systems**. A quoted ARM ID lets the visualiser reuse an existing Azure reference and identify its subscription group.
+
+The inspector shows the source document and a verbatim quote for discovered groups, systems and links. The visualiser caches extraction results in memory. Relevant inventory or document changes clear stale results. If analysis fails, the Azure map stays usable and the visualiser reports the failure.
+
+Switch between **Azure only** and **Azure + documentation** to hide or show the documented groups, resources and links. With an empty documentation folder, **Refresh Azure** updates the snapshot.
 
 Enable `Architecture__AutoAnalyse=true` to submit changed documents automatically. The default is manual analysis. No credentials are included in the solution or the browser bundle.
 
