@@ -30,11 +30,12 @@ internal sealed class AzureCli
         {
             // The standard Windows MSI ships a Python entry point beside its batch wrapper.
             // Passing argv directly also avoids cmd.exe reparsing Azure resource names.
+            // Isolated mode (-I) ignores PYTHONIOENCODING, so -X utf8 stops Python falling back to the ANSI code page.
             var python = Path.GetFullPath(Path.Combine(Path.GetDirectoryName(executable)!, "..", "python.exe"));
             if (!File.Exists(python))
                 throw new InvalidOperationException("The Azure CLI batch launcher requires the standard Windows MSI installation.");
             start.FileName = python;
-            foreach (var argument in new[] { "-IBm", "azure.cli" })
+            foreach (var argument in new[] { "-X", "utf8", "-IBm", "azure.cli" })
                 start.ArgumentList.Add(argument);
         }
 

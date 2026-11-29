@@ -5,8 +5,12 @@ using AzureArchitecture.Topology;
 
 namespace AzureArchitecture.Collector;
 
-internal sealed class AzureCollector(AzureCli cli, int parallelism)
+internal delegate Task<JsonElement> ReadAzureCli(CancellationToken cancellationToken, params string[] arguments);
+
+internal sealed class AzureCollector(ReadAzureCli read, int parallelism)
 {
+    public AzureCollector(AzureCli cli, int parallelism) : this(cli.ReadAsync, parallelism) { }
+
     private static readonly StringComparer Ids = StringComparer.OrdinalIgnoreCase;
     private static readonly (string Type, string Version, string? Filter)[] SubscriptionCollections =
     [
@@ -44,13 +48,13 @@ internal sealed class AzureCollector(AzureCli cli, int parallelism)
 
     public async Task<AzureSnapshot> CollectAsync(CancellationToken cancellationToken)
     {
-        var account = await cli.ReadAsync(cancellationToken, "account", "show");
+        var account = await read(cancellationToken, "account", "show");
         var subscriptionId = GetString(account, "id");
         if (!Guid.TryParse(subscriptionId, out _))
             throw new InvalidOperationException("Azure CLI did not report a default subscription ID.");
 
-        var groupsTask = cli.ReadAsync(cancellationToken, "group", "list", "--subscription", subscriptionId);
-        var inventoryTask = cli.ReadAsync(cancellationToken, "resource", "list", "--subscription", subscriptionId);
+        var groupsTask = read(cancellationToken, "group", "list", "--subscription", subscriptionId);
+        var inventoryTask = read(cancellationToken, "resource", "list", "--subscription", subscriptionId);
         await Task.WhenAll(groupsTask, inventoryTask);
 
         var groups = (await groupsTask).EnumerateArray()
@@ -73,7 +77,7 @@ internal sealed class AzureCollector(AzureCli cli, int parallelism)
 
             try
             {
-                details[resource.Id] = await cli.ReadAsync(token, "resource", "show", "--ids", resource.Id,
+                details[resource.Id] = await read(token, "resource", "show", "--ids", resource.Id,
                     "--subscription", subscriptionId);
             }
             catch (InvalidOperationException)
@@ -159,7 +163,7 @@ internal sealed class AzureCollector(AzureCli cli, int parallelism)
     private async Task<Dictionary<string, string>> ReadProviderVersionsAsync(
         string provider, string subscription, CancellationToken cancellationToken)
     {
-        var metadata = await cli.ReadAsync(cancellationToken, "provider", "show", "--namespace", provider,
+        var metadata = await read(cancellationToken, "provider", "show", "--namespace", provider,
             "--subscription", subscription);
         var result = new Dictionary<string, string>(Ids);
         foreach (var type in Value(metadata, "resourceTypes").EnumerateArray())
@@ -213,7 +217,7 @@ internal sealed class AzureCollector(AzureCli cli, int parallelism)
             if (!pages.Add(next))
                 throw new InvalidOperationException("Repeated ARM continuation URL.");
 
-            var page = await cli.ReadAsync(cancellationToken, "rest", "--method", "get", "--url", next,
+            var page = await read(cancellationToken, "rest", "--method", "get", "--url", next,
                 "--subscription", subscription);
             if (Value(page, "value") is not { ValueKind: JsonValueKind.Array } children)
                 throw new InvalidOperationException("Unexpected ARM collection response.");

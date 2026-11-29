@@ -37,8 +37,9 @@ public partial class Home
         : Inventory ? "Browse resources and open their connections."
         : View == ExplorerView.ResourceMap ? "Explore individual resources and their connections across all groups."
         : "Explore resource groups, dependencies and data flows.";
-    private string RefreshLabel => State.Capturing ? "Refreshing Azure…" : State.Analysing ? "Analysing documents…"
-        : State.Documents.Length > 0 ? "Refresh Azure & analyse documents" : "Refresh Azure";
+    private bool Busy => State.Capturing || State.Analysing;
+    private string RefreshLabel => State.Capturing ? "Refreshing Azure…" : "Refresh Azure";
+    private string AnalyseLabel => State.Analysing ? "Analysing documents…" : "Analyse documents";
     private string SnapshotStatus => State.Capturing ? "Refreshing Azure" : State.Snapshot is null ? "Waiting for snapshot"
         : State.SnapshotNotice is null ? "Watching snapshot" : "Showing last capture";
 
@@ -48,7 +49,7 @@ public partial class Home
         : State.Analysed ? $"{State.Documentation.Groups.Length} external group(s), " +
             $"{State.Documentation.Resources.Length} external resource(s) and {State.Documentation.Links.Length} relationship(s) " +
             (ShowDocumentation ? "in the current map." : "available when documentation is shown.")
-        : "Refresh Azure and analyse the current files to add documented topology.";
+        : "Analyse the current files to add documented topology.";
 
     protected override void OnInitialized()
     {
@@ -117,9 +118,12 @@ public partial class Home
         ReadState();
     }
 
-    private async Task Refresh()
+    private Task RefreshAzure() => Track(TopologyService.RefreshAzureAsync(lifetime.Token));
+
+    private Task AnalyseDocuments() => Track(TopologyService.AnalyseDocumentsAsync(lifetime.Token));
+
+    private async Task Track(Task work)
     {
-        var work = TopologyService.RefreshAndAnalyseAsync(lifetime.Token);
         ReadState();
         await work;
         ReadState();

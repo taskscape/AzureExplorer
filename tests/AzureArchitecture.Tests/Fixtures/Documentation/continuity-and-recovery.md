@@ -1,0 +1,5 @@
+# Continuity architecture and recovery runbook
+
+The shared-transit-vnet in rg-northstar-shared-connectivity uses ARM ID /subscriptions/22222222-2222-4222-8222-222222222222/resourceGroups/rg-northstar-shared-connectivity/providers/Microsoft.Network/virtualNetworks/shared-transit-vnet. The shared transit network is operated by the central connectivity team. vgw-northstar-hub depends on shared-transit-vnet for the standby warehouse route. Network operations approve a failover only when both Warsaw route probes have failed for three minutes. They validate stock-adjustments traffic before restoring the primary route.
+
+The Continuity Operations group runs in the on-premises Poznan recovery site. Recovery Vault is the immutable backup appliance in Continuity Operations. dispatch-evidence exports encrypted evidence bundles to Recovery Vault. Recovery Vault sends the latest verified restore manifest to fulfillment-worker. Restore drills run quarterly. The target is a recovery point within 30 minutes and a return to service within four hours. The recovery operator checks the manifest sequence against the ledger before opening the order intake backlog.

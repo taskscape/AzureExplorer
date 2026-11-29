@@ -1,0 +1,262 @@
+{
+  "on-premises/warehouse-and-factory.md": {
+    "groups": [
+      {
+        "key": "g-warsaw",
+        "name": "Warsaw Fulfillment Systems",
+        "scope": "on-premises Warsaw DC",
+        "evidence": "The Warsaw Fulfillment Systems group runs in the on-premises Warsaw DC."
+      },
+      {
+        "key": "g-katowice",
+        "name": "Katowice ERP Systems",
+        "scope": "on-premises Katowice DC",
+        "evidence": "The Katowice ERP Systems group runs in the on-premises Katowice DC."
+      },
+      {
+        "key": "g-lodz",
+        "name": "Lodz Factory Systems",
+        "scope": "on-premises Lodz plant",
+        "evidence": "The Lodz Factory Systems group runs in the on-premises Lodz plant."
+      }
+    ],
+    "resources": [
+      {
+        "key": "x-bridge",
+        "name": "Warehouse Bridge",
+        "group": "g-warsaw",
+        "type": "Integration service",
+        "armId": "",
+        "evidence": "Warehouse Bridge is the Service Bus integration service in Warsaw Fulfillment Systems."
+      },
+      {
+        "key": "x-wms",
+        "name": "Warehouse Control",
+        "group": "g-warsaw",
+        "type": "Warehouse management system",
+        "armId": "",
+        "evidence": "Warehouse Control is the inventory and picking application in Warsaw Fulfillment Systems."
+      },
+      {
+        "key": "x-broker",
+        "name": "Scanner Broker",
+        "group": "g-warsaw",
+        "type": "MQTT broker",
+        "armId": "",
+        "evidence": "Scanner Broker is the MQTT aggregation service in Warsaw Fulfillment Systems."
+      },
+      {
+        "key": "x-relay",
+        "name": "Telemetry Relay",
+        "group": "g-lodz",
+        "type": "Telemetry relay",
+        "armId": "",
+        "evidence": "Telemetry Relay is the outbound factory integration service in Lodz Factory Systems."
+      },
+      {
+        "key": "x-historian",
+        "name": "Line Historian",
+        "group": "g-lodz",
+        "type": "Industrial historian",
+        "armId": "",
+        "evidence": "Line Historian is the buffer for production counters in Lodz Factory Systems."
+      },
+      {
+        "key": "x-erp",
+        "name": "ERP Ledger",
+        "group": "g-katowice",
+        "type": "ERP system",
+        "armId": "",
+        "evidence": "ERP Ledger is the accounting system in Katowice ERP Systems."
+      },
+      {
+        "key": "x-spooler",
+        "name": "Manifest Spooler",
+        "group": "g-katowice",
+        "type": "Batch export service",
+        "armId": "",
+        "evidence": "Manifest Spooler is the batch export service in Katowice ERP Systems."
+      }
+    ],
+    "links": [
+      {
+        "from": "@warehouse-dispatch",
+        "to": "x-bridge",
+        "kind": "dataFlow",
+        "channel": "Fulfillment commands",
+        "evidence": "The warehouse-dispatch subscription delivers fulfillment commands to Warehouse Bridge."
+      },
+      {
+        "from": "x-bridge",
+        "to": "x-wms",
+        "kind": "dataFlow",
+        "channel": "Pick and pack instructions",
+        "evidence": "Warehouse Bridge sends pick and pack instructions to Warehouse Control."
+      },
+      {
+        "from": "x-broker",
+        "to": "x-wms",
+        "kind": "dataFlow",
+        "channel": "Barcode scans",
+        "evidence": "Scanner Broker publishes barcode scans to Warehouse Control."
+      },
+      {
+        "from": "x-bridge",
+        "to": "@stock-adjustments",
+        "kind": "dataFlow",
+        "channel": "Inventory deltas",
+        "evidence": "Warehouse Bridge publishes inventory deltas to stock-adjustments."
+      },
+      {
+        "from": "x-bridge",
+        "to": "@vgw-northstar-hub",
+        "kind": "dependency",
+        "channel": "Hybrid VPN route",
+        "evidence": "Warehouse Bridge depends on vgw-northstar-hub for its private route into Azure."
+      },
+      {
+        "from": "x-historian",
+        "to": "x-relay",
+        "kind": "dataFlow",
+        "channel": "Machine counters",
+        "evidence": "Line Historian streams machine counters to Telemetry Relay."
+      },
+      {
+        "from": "x-relay",
+        "to": "@equipment-telemetry",
+        "kind": "dataFlow",
+        "channel": "Normalized equipment readings",
+        "evidence": "Telemetry Relay publishes normalized equipment readings to equipment-telemetry."
+      },
+      {
+        "from": "x-wms",
+        "to": "x-erp",
+        "kind": "dataFlow",
+        "channel": "Completed shipments",
+        "evidence": "Warehouse Control sends completed shipment records to ERP Ledger."
+      },
+      {
+        "from": "x-erp",
+        "to": "x-spooler",
+        "kind": "dataFlow",
+        "channel": "Settled manifests",
+        "evidence": "ERP Ledger sends settled order manifests to Manifest Spooler."
+      },
+      {
+        "from": "x-spooler",
+        "to": "@dispatch-evidence",
+        "kind": "dataFlow",
+        "channel": "Signed daily manifests",
+        "evidence": "Manifest Spooler uploads signed daily manifests to dispatch-evidence."
+      }
+    ]
+  },
+  "order-pipeline.md": {
+    "groups": [],
+    "resources": [
+      {
+        "key": "x-notify",
+        "name": "Parcel Notify",
+        "group": "",
+        "type": "SaaS notifications",
+        "armId": "",
+        "evidence": "Parcel Notify is the contracted SaaS notification service."
+      }
+    ],
+    "links": [
+      {
+        "from": "@order-routing-api",
+        "to": "@order-intake",
+        "kind": "dataFlow",
+        "channel": "Validated orders",
+        "evidence": "order-routing-api publishes validated orders to order-intake."
+      },
+      {
+        "from": "@order-intake",
+        "to": "@fulfillment-worker",
+        "kind": "dataFlow",
+        "channel": "Queued orders",
+        "evidence": "order-intake delivers queued orders to fulfillment-worker."
+      },
+      {
+        "from": "@fulfillment-worker",
+        "to": "@fulfillment-db",
+        "kind": "dataFlow",
+        "channel": "Committed fulfillment records",
+        "evidence": "fulfillment-worker writes committed fulfillment records to fulfillment-db."
+      },
+      {
+        "from": "@fulfillment-worker",
+        "to": "@order-events",
+        "kind": "dataFlow",
+        "channel": "Order status events",
+        "evidence": "fulfillment-worker publishes committed order status events to order-events."
+      },
+      {
+        "from": "@order-routing-api",
+        "to": "x-notify",
+        "kind": "dataFlow",
+        "channel": "Customer receipt requests",
+        "evidence": "order-routing-api sends customer receipt requests to Parcel Notify."
+      },
+      {
+        "from": "@fulfillment-worker",
+        "to": "@dispatch-evidence",
+        "kind": "dependency",
+        "channel": "Manifest reconciliation input",
+        "evidence": "fulfillment-worker reads signed manifests from dispatch-evidence for reconciliation."
+      }
+    ]
+  },
+  "continuity-and-recovery.md": {
+    "groups": [
+      {
+        "key": "g-dr",
+        "name": "Continuity Operations",
+        "scope": "on-premises Poznan recovery site",
+        "evidence": "The Continuity Operations group runs in the on-premises Poznan recovery site."
+      }
+    ],
+    "resources": [
+      {
+        "key": "x-transit",
+        "name": "shared-transit-vnet",
+        "group": "",
+        "type": "Virtual network",
+        "armId": "/subscriptions/22222222-2222-4222-8222-222222222222/resourceGroups/rg-northstar-shared-connectivity/providers/Microsoft.Network/virtualNetworks/shared-transit-vnet",
+        "evidence": "The shared-transit-vnet in rg-northstar-shared-connectivity uses ARM ID /subscriptions/22222222-2222-4222-8222-222222222222/resourceGroups/rg-northstar-shared-connectivity/providers/Microsoft.Network/virtualNetworks/shared-transit-vnet."
+      },
+      {
+        "key": "x-vault",
+        "name": "Recovery Vault",
+        "group": "g-dr",
+        "type": "Backup appliance",
+        "armId": "",
+        "evidence": "Recovery Vault is the immutable backup appliance in Continuity Operations."
+      }
+    ],
+    "links": [
+      {
+        "from": "@vgw-northstar-hub",
+        "to": "x-transit",
+        "kind": "dependency",
+        "channel": "Standby warehouse route",
+        "evidence": "vgw-northstar-hub depends on shared-transit-vnet for the standby warehouse route."
+      },
+      {
+        "from": "@dispatch-evidence",
+        "to": "x-vault",
+        "kind": "dataFlow",
+        "channel": "Encrypted evidence bundles",
+        "evidence": "dispatch-evidence exports encrypted evidence bundles to Recovery Vault."
+      },
+      {
+        "from": "x-vault",
+        "to": "@fulfillment-worker",
+        "kind": "dataFlow",
+        "channel": "Verified restore manifest",
+        "evidence": "Recovery Vault sends the latest verified restore manifest to fulfillment-worker."
+      }
+    ]
+  }
+}

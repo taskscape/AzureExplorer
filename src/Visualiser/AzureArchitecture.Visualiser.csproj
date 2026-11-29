@@ -8,6 +8,7 @@
   </PropertyGroup>
 
   <ItemGroup>
+    <InternalsVisibleTo Include="AzureArchitecture.Tests" />
     <Compile Include="../Topology/*.cs" Link="Topology/%(Filename)%(Extension)" />
     <Compile Include="../Collector/AzureCli.cs;../Collector/AzureCollector.cs" Link="Collector/%(Filename)%(Extension)" />
   </ItemGroup>

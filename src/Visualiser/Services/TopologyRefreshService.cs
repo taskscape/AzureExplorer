@@ -23,7 +23,7 @@ internal sealed class TopologyRefreshService : BackgroundService
     private readonly TimeSpan interval;
     private readonly object sync = new();
     private readonly SemaphoreSlim readGate = new(1);
-    private readonly Dictionary<string, DocumentTopology> cache = new();
+    private readonly AnalysisCache cache;
     private (DateTime Timestamp, long Size)? snapshotStamp;
     private SourceData? input;
     private string? attempted;
@@ -41,6 +41,11 @@ internal sealed class TopologyRefreshService : BackgroundService
         var basePath = repository?.FullName ?? environment.ContentRootPath;
         SnapshotPath = Path.GetFullPath(configuration["Architecture:SnapshotPath"] ?? "data/snapshot.json", basePath);
         DocumentationPath = Path.GetFullPath(configuration["Architecture:DocumentationPath"] ?? "data/documentation", basePath);
+        // Default beside the snapshot, so a host that relocates its data keeps saved analysis with it.
+        var cachePath = configuration["Architecture:AnalysisCachePath"];
+        cache = new AnalysisCache(string.IsNullOrWhiteSpace(cachePath)
+            ? Path.Combine(Path.GetDirectoryName(SnapshotPath)!, "analysis-cache")
+            : Path.GetFullPath(cachePath, basePath));
         autoAnalyse = configuration.GetValue("Architecture:AutoAnalyse", false);
         interval = TimeSpan.FromSeconds(Math.Clamp(configuration.GetValue("Architecture:RefreshSeconds", 3), 1, 300));
     }
@@ -117,7 +122,7 @@ internal sealed class TopologyRefreshService : BackgroundService
         var resources = snapshot?.Resources ?? [];
         var subscriptionId = snapshot?.SubscriptionId;
         var catalogHash = Hash(new { analyser.Model, subscriptionId, resources });
-        var next = new SourceData(Hash(new { catalogHash, documents }), catalogHash, resources, subscriptionId, documents);
+        var next = new SourceData(Hash(new { catalogHash, documents }), resources, subscriptionId, documents);
         lock (sync)
         {
             var previous = input;
@@ -139,7 +144,7 @@ internal sealed class TopologyRefreshService : BackgroundService
         }
     }
 
-    public async Task RefreshAndAnalyseAsync(CancellationToken cancellationToken)
+    public async Task RefreshAzureAsync(CancellationToken cancellationToken)
     {
         lock (sync)
         {
@@ -148,6 +153,7 @@ internal sealed class TopologyRefreshService : BackgroundService
             current = current with { Capturing = true, CaptureNotice = null };
         }
 
+        string? notice = null;
         try
         {
             try
@@ -157,35 +163,29 @@ internal sealed class TopologyRefreshService : BackgroundService
             }
             catch (Exception error) when (error is IOException or UnauthorizedAccessException or JsonException or InvalidOperationException)
             {
-                lock (sync)
-                    current = current with { CaptureNotice = "Azure refresh failed. Check Azure CLI sign-in, subscription permissions and the snapshot path." };
+                notice = "Azure refresh failed. Check Azure CLI sign-in, subscription permissions and the snapshot path.";
             }
             await RefreshAsync(cancellationToken);
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
-            FinishCapture("Azure refresh cancelled.");
-            return;
+            notice = "Azure refresh cancelled.";
         }
-        await AnalyseAsync(automatic: false, cancellationToken);
+        finally
+        {
+            lock (sync)
+                current = current with { Capturing = false, CaptureNotice = notice };
+        }
     }
 
-    private void FinishCapture(string notice)
-    {
-        lock (sync)
-            current = current with { Capturing = false, CaptureNotice = notice };
-    }
+    public Task AnalyseDocumentsAsync(CancellationToken cancellationToken) => AnalyseAsync(automatic: false, cancellationToken);
 
     private async Task AnalyseAsync(bool automatic, CancellationToken cancellationToken)
     {
         SourceData data;
         lock (sync)
         {
-            if (automatic && current.Capturing)
-                return;
-            if (!automatic)
-                current = current with { Capturing = false };
-            if (input is null || current.Analysing || !ApiConfigured ||
+            if (input is null || current.Capturing || current.Analysing || !ApiConfigured ||
                 input.Documents.Length == 0 || automatic && attempted == input.Fingerprint)
                 return;
             data = input;
@@ -197,18 +197,9 @@ internal sealed class TopologyRefreshService : BackgroundService
         string? errorNotice = null;
         try
         {
+            // Unchanged documents are answered from the saved cache, including after a restart.
             foreach (var document in data.Documents)
-            {
-                var hash = Hash(new { data.Catalog, document });
-                if (!automatic || !cache.TryGetValue(hash, out var topology))
-                {
-                    topology = await analyser.AnalyseAsync(document, data.Resources, data.SubscriptionId, cancellationToken);
-                    if (cache.Count >= 256)
-                        cache.Clear();
-                    cache[hash] = topology;
-                }
-                results.Add(topology);
-            }
+                results.Add(await analyser.AnalyseAsync(document, data.Resources, data.SubscriptionId, cache, cancellationToken));
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
@@ -251,6 +242,6 @@ internal sealed class TopologyRefreshService : BackgroundService
 
     private static string Hash<T>(T input) => Convert.ToHexString(SHA256.HashData(JsonSerializer.SerializeToUtf8Bytes(input)));
 
-    private sealed record SourceData(string Fingerprint, string Catalog, TopologyResource[] Resources, string? SubscriptionId,
+    private sealed record SourceData(string Fingerprint, TopologyResource[] Resources, string? SubscriptionId,
         ArchitectureDocument[] Documents);
 }

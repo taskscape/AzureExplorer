@@ -1,0 +1,234 @@
+{
+  "Microsoft.Network": {
+    "namespace": "Microsoft.Network",
+    "registrationState": "Registered",
+    "resourceTypes": [
+      {
+        "resourceType": "virtualNetworks/subnets",
+        "apiVersions": [
+          "2025-12-01-preview",
+          "2022-01-01",
+          "2024-05-01"
+        ]
+      },
+      {
+        "resourceType": "virtualNetworks/virtualNetworkPeerings",
+        "apiVersions": [
+          "2025-12-01-preview",
+          "2022-01-01",
+          "2024-05-01"
+        ]
+      }
+    ]
+  },
+  "Microsoft.Web": {
+    "namespace": "Microsoft.Web",
+    "registrationState": "Registered",
+    "resourceTypes": [
+      {
+        "resourceType": "sites/slots",
+        "apiVersions": [
+          "2025-12-01-preview",
+          "2022-01-01",
+          "2024-04-01"
+        ]
+      }
+    ]
+  },
+  "Microsoft.App": {
+    "namespace": "Microsoft.App",
+    "registrationState": "Registered",
+    "resourceTypes": [
+      {
+        "resourceType": "containerApps/revisions",
+        "apiVersions": [
+          "2025-12-01-preview",
+          "2022-01-01",
+          "2024-03-01"
+        ]
+      }
+    ]
+  },
+  "Microsoft.Sql": {
+    "namespace": "Microsoft.Sql",
+    "registrationState": "Registered",
+    "resourceTypes": [
+      {
+        "resourceType": "servers/databases",
+        "apiVersions": [
+          "2025-12-01-preview",
+          "2022-01-01",
+          "2023-08-01"
+        ]
+      },
+      {
+        "resourceType": "servers/elasticPools",
+        "apiVersions": [
+          "2025-12-01-preview",
+          "2022-01-01",
+          "2023-08-01"
+        ]
+      }
+    ]
+  },
+  "Microsoft.Storage": {
+    "namespace": "Microsoft.Storage",
+    "registrationState": "Registered",
+    "resourceTypes": [
+      {
+        "resourceType": "storageAccounts/blobServices",
+        "apiVersions": [
+          "2025-12-01-preview",
+          "2022-01-01",
+          "2023-05-01"
+        ]
+      },
+      {
+        "resourceType": "storageAccounts/blobServices/containers",
+        "apiVersions": [
+          "2025-12-01-preview",
+          "2022-01-01",
+          "2023-05-01"
+        ]
+      },
+      {
+        "resourceType": "storageAccounts/fileServices",
+        "apiVersions": [
+          "2025-12-01-preview",
+          "2022-01-01",
+          "2023-05-01"
+        ]
+      },
+      {
+        "resourceType": "storageAccounts/fileServices/shares",
+        "apiVersions": [
+          "2025-12-01-preview",
+          "2022-01-01",
+          "2023-05-01"
+        ]
+      },
+      {
+        "resourceType": "storageAccounts/queueServices",
+        "apiVersions": [
+          "2025-12-01-preview",
+          "2022-01-01",
+          "2023-05-01"
+        ]
+      },
+      {
+        "resourceType": "storageAccounts/queueServices/queues",
+        "apiVersions": [
+          "2025-12-01-preview",
+          "2022-01-01",
+          "2023-05-01"
+        ]
+      },
+      {
+        "resourceType": "storageAccounts/tableServices",
+        "apiVersions": [
+          "2025-12-01-preview",
+          "2022-01-01",
+          "2023-05-01"
+        ]
+      },
+      {
+        "resourceType": "storageAccounts/tableServices/tables",
+        "apiVersions": [
+          "2025-12-01-preview",
+          "2022-01-01",
+          "2023-05-01"
+        ]
+      }
+    ]
+  },
+  "Microsoft.ServiceBus": {
+    "namespace": "Microsoft.ServiceBus",
+    "registrationState": "Registered",
+    "resourceTypes": [
+      {
+        "resourceType": "namespaces/queues",
+        "apiVersions": [
+          "2025-12-01-preview",
+          "2022-01-01",
+          "2024-01-01"
+        ]
+      },
+      {
+        "resourceType": "namespaces/topics",
+        "apiVersions": [
+          "2025-12-01-preview",
+          "2022-01-01",
+          "2024-01-01"
+        ]
+      },
+      {
+        "resourceType": "namespaces/topics/subscriptions",
+        "apiVersions": [
+          "2025-12-01-preview",
+          "2022-01-01",
+          "2024-01-01"
+        ]
+      }
+    ]
+  },
+  "Microsoft.EventHub": {
+    "namespace": "Microsoft.EventHub",
+    "registrationState": "Registered",
+    "resourceTypes": [
+      {
+        "resourceType": "namespaces/eventhubs",
+        "apiVersions": [
+          "2025-12-01-preview",
+          "2022-01-01",
+          "2024-01-01"
+        ]
+      },
+      {
+        "resourceType": "namespaces/eventhubs/consumerGroups",
+        "apiVersions": [
+          "2025-12-01-preview",
+          "2022-01-01",
+          "2024-01-01"
+        ]
+      }
+    ]
+  },
+  "Microsoft.Cdn": {
+    "namespace": "Microsoft.Cdn",
+    "registrationState": "Registered",
+    "resourceTypes": [
+      {
+        "resourceType": "profiles/afdEndpoints",
+        "apiVersions": [
+          "2025-12-01-preview",
+          "2022-01-01",
+          "2024-02-01"
+        ]
+      },
+      {
+        "resourceType": "profiles/originGroups",
+        "apiVersions": [
+          "2025-12-01-preview",
+          "2022-01-01",
+          "2024-02-01"
+        ]
+      },
+      {
+        "resourceType": "profiles/afdEndpoints/routes",
+        "apiVersions": [
+          "2025-12-01-preview",
+          "2022-01-01",
+          "2024-02-01"
+        ]
+      },
+      {
+        "resourceType": "profiles/originGroups/origins",
+        "apiVersions": [
+          "2025-12-01-preview",
+          "2022-01-01",
+          "2024-02-01"
+        ]
+      }
+    ]
+  }
+}

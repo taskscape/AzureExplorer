@@ -67,9 +67,19 @@
                 <h1>@Title</h1>
                 <p>@Description</p>
             </div>
-            <button class="analyse-button" disabled="@(State.Capturing || State.Analysing)" @onclick="Refresh">
-                <Icon Name="@(State.Documents.Length > 0 ? "spark" : "refresh")" Size="17" /> @RefreshLabel
-            </button>
+            <div class="intro-actions">
+                @if (State.Documents.Length > 0)
+                {
+                    <button class="action-button secondary" disabled="@(Busy || !TopologyService.ApiConfigured)"
+                            title="@(TopologyService.ApiConfigured ? "Unchanged documents reuse saved results" : "Set OPENAI_API_KEY to enable document analysis")"
+                            @onclick="AnalyseDocuments">
+                        <Icon Name="spark" Size="17" /> @AnalyseLabel
+                    </button>
+                }
+                <button class="action-button" disabled="@Busy" @onclick="RefreshAzure">
+                    <Icon Name="refresh" Size="17" /> @RefreshLabel
+                </button>
+            </div>
         </div>
 
         @if (State.CaptureNotice is not null || State.SnapshotNotice is not null || State.DocumentationNotice is not null || State.AnalysisNotice is not null)
@@ -171,8 +181,8 @@
                                 @foreach (var arrow in chart.Arrows)
                                 {
                                     var edge = arrow.Edge;
-                                    var from = Find(edge.From)?.Name ?? edge.From;
-                                    var to = Find(edge.To)?.Name ?? edge.To;
+                                    var from = Find(edge.From)?.Name ?? GroupTitle(edge.From);
+                                    var to = Find(edge.To)?.Name ?? GroupTitle(edge.To);
                                     var emphasized = Same(Selection, edge.From) || Same(Selection, edge.To);
                                     <div class="edge-label @edge.Style @(emphasized ? "emphasized" : "")"
                                          role="group" aria-label="@($"{KindLabel(edge.Links[0])} from {from} to {to}")"

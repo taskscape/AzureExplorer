@@ -1,5 +1,4 @@
 using System.Net.Http.Headers;
-using System.Net.Http.Json;
 using System.Text.Json;
 using AzureArchitecture.Topology;
 
@@ -84,13 +83,18 @@ internal sealed class OpenAiTopologyExtractor(HttpClient client, IConfiguration 
         }
         """);
 
-    public bool Configured => !string.IsNullOrWhiteSpace(Environment.GetEnvironmentVariable("OPENAI_API_KEY"));
+    internal Func<string?> ReadApiKey { get; init; } = static () => Environment.GetEnvironmentVariable("OPENAI_API_KEY");
+    public bool Configured => !string.IsNullOrWhiteSpace(ReadApiKey());
     public string Model => configuration["OpenAI:Model"] ?? "gpt-4.1-mini";
 
+    public Task<DocumentTopology> AnalyseAsync(ArchitectureDocument document, TopologyResource[] resources,
+        string? subscriptionId, CancellationToken cancellationToken) =>
+        AnalyseAsync(document, resources, subscriptionId, cache: null, cancellationToken);
+
     public async Task<DocumentTopology> AnalyseAsync(ArchitectureDocument document, TopologyResource[] resources,
-        string? subscriptionId, CancellationToken cancellationToken)
+        string? subscriptionId, AnalysisCache? cache, CancellationToken cancellationToken)
     {
-        var key = Environment.GetEnvironmentVariable("OPENAI_API_KEY");
+        var key = ReadApiKey();
         if (string.IsNullOrWhiteSpace(key))
             throw new InvalidOperationException("Set OPENAI_API_KEY on the visualiser process to analyse documents.");
 
@@ -105,7 +109,7 @@ internal sealed class OpenAiTopologyExtractor(HttpClient client, IConfiguration 
             var excerpt = document.Text.Substring(offset, length);
             var possible = SelectCandidates(resources, excerpt);
             results.Add(await AnalyseExcerptAsync(key, document.Name, excerpt, possible, knownResources,
-                subscriptionId, cancellationToken));
+                subscriptionId, cache, cancellationToken));
             if (offset + length == document.Text.Length)
                 break;
             offset += length - 400;
@@ -130,7 +134,7 @@ internal sealed class OpenAiTopologyExtractor(HttpClient client, IConfiguration 
 
     private async Task<DocumentTopology> AnalyseExcerptAsync(string key, string name, string excerpt,
         TopologyResource[] resources, IReadOnlyDictionary<string, TopologyResource> knownResources,
-        string? subscriptionId, CancellationToken cancellationToken)
+        string? subscriptionId, AnalysisCache? cache, CancellationToken cancellationToken)
     {
         var inventory = resources.Select((resource, index) => new
         {
@@ -149,9 +153,19 @@ internal sealed class OpenAiTopologyExtractor(HttpClient client, IConfiguration 
             text = new { format = new { type = "json_schema", name = "architecture_topology", strict = true, schema = Schema } }
         };
 
+        // Hash the exact bytes sent so a saved result is reused only for an identical request.
+        var requestBody = JsonSerializer.SerializeToUtf8Bytes(payload, JsonSerializerOptions.Web);
+        var cacheKey = AnalysisCache.Key(requestBody);
+        if (cache is not null && await cache.ReadAsync(cacheKey, cancellationToken) is { } saved &&
+            ReadSavedTopology(saved, name, excerpt, ids, knownResources, subscriptionId) is { } reused)
+            return reused;
+
         using var request = new HttpRequestMessage(HttpMethod.Post, "https://api.openai.com/v1/responses")
         {
-            Content = JsonContent.Create(payload)
+            Content = new ByteArrayContent(requestBody)
+            {
+                Headers = { ContentType = new MediaTypeHeaderValue("application/json") { CharSet = "utf-8" } }
+            }
         };
         request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", key);
         using var response = await client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, cancellationToken);
@@ -171,7 +185,26 @@ internal sealed class OpenAiTopologyExtractor(HttpClient client, IConfiguration 
             throw new InvalidOperationException("OpenAI did not return a structured architecture result.");
 
         using var extracted = JsonDocument.Parse(outputText[0]);
-        return ReadTopology(extracted.RootElement, name, excerpt, ids, knownResources, subscriptionId);
+        var topology = ReadTopology(extracted.RootElement, name, excerpt, ids, knownResources, subscriptionId);
+        if (cache is not null)
+            await cache.WriteAsync(cacheKey, outputText[0], cancellationToken);
+        return topology;
+    }
+
+    // Saved output is validated again on every read, so a damaged file falls back to a new request.
+    private static DocumentTopology? ReadSavedTopology(string output, string file, string excerpt,
+        Dictionary<string, string> ids, IReadOnlyDictionary<string, TopologyResource> knownResources, string? subscriptionId)
+    {
+        try
+        {
+            using var saved = JsonDocument.Parse(output);
+            return ReadTopology(saved.RootElement, file, excerpt, new Dictionary<string, string>(ids), knownResources,
+                subscriptionId);
+        }
+        catch (Exception error) when (error is JsonException or KeyNotFoundException or InvalidOperationException)
+        {
+            return null;
+        }
     }
 
     internal static DocumentTopology ReadTopology(JsonElement extracted, string file, string excerpt,

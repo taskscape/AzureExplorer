@@ -1,0 +1,58 @@
+[
+  {
+    "id": "/subscriptions/11111111-1111-4111-8111-111111111111/resourceGroups/rg-northstar-connectivity",
+    "name": "rg-northstar-connectivity",
+    "location": "westeurope",
+    "properties": {
+      "provisioningState": "Succeeded"
+    }
+  },
+  {
+    "id": "/subscriptions/11111111-1111-4111-8111-111111111111/resourceGroups/rg-northstar-commerce",
+    "name": "rg-northstar-commerce",
+    "location": "westeurope",
+    "properties": {
+      "provisioningState": "Succeeded"
+    }
+  },
+  {
+    "id": "/subscriptions/11111111-1111-4111-8111-111111111111/resourceGroups/rg-northstar-data",
+    "name": "rg-northstar-data",
+    "location": "westeurope",
+    "properties": {
+      "provisioningState": "Succeeded"
+    }
+  },
+  {
+    "id": "/subscriptions/11111111-1111-4111-8111-111111111111/resourceGroups/rg-northstar-messaging",
+    "name": "rg-northstar-messaging",
+    "location": "westeurope",
+    "properties": {
+      "provisioningState": "Succeeded"
+    }
+  },
+  {
+    "id": "/subscriptions/11111111-1111-4111-8111-111111111111/resourceGroups/rg-northstar-monitoring",
+    "name": "rg-northstar-monitoring",
+    "location": "westeurope",
+    "properties": {
+      "provisioningState": "Succeeded"
+    }
+  },
+  {
+    "id": "/subscriptions/11111111-1111-4111-8111-111111111111/resourceGroups/rg-northstar-identity",
+    "name": "rg-northstar-identity",
+    "location": "westeurope",
+    "properties": {
+      "provisioningState": "Succeeded"
+    }
+  },
+  {
+    "id": "/subscriptions/11111111-1111-4111-8111-111111111111/resourceGroups/rg-northstar-future",
+    "name": "rg-northstar-future",
+    "location": "westeurope",
+    "properties": {
+      "provisioningState": "Succeeded"
+    }
+  }
+]

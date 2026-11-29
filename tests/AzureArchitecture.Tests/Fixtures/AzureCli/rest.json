@@ -1,0 +1,485 @@
+{
+  "/subscriptions/11111111-1111-4111-8111-111111111111/resourceGroups/rg-northstar-connectivity/providers/Microsoft.Network/virtualNetworks/vnet-northstar-hub/subnets?api-version=2024-05-01": {
+    "value": [
+      {
+        "id": "/subscriptions/11111111-1111-4111-8111-111111111111/resourceGroups/rg-northstar-connectivity/providers/Microsoft.Network/virtualNetworks/vnet-northstar-hub/subnets/GatewaySubnet",
+        "name": "GatewaySubnet",
+        "type": "Microsoft.Network/virtualNetworks/subnets",
+        "location": "westeurope",
+        "properties": {
+          "addressPrefix": "10.24.255.0/27"
+        }
+      }
+    ]
+  },
+  "/subscriptions/11111111-1111-4111-8111-111111111111/resourceGroups/rg-northstar-connectivity/providers/Microsoft.Network/virtualNetworks/vnet-northstar-hub/virtualNetworkPeerings?api-version=2024-05-01": {
+    "value": [
+      {
+        "id": "/subscriptions/11111111-1111-4111-8111-111111111111/resourceGroups/rg-northstar-connectivity/providers/Microsoft.Network/virtualNetworks/vnet-northstar-hub/virtualNetworkPeerings/hub-to-commerce",
+        "name": "hub-to-commerce",
+        "type": "Microsoft.Network/virtualNetworks/virtualNetworkPeerings",
+        "location": "westeurope",
+        "properties": {
+          "remoteVirtualNetwork": {
+            "id": "/subscriptions/11111111-1111-4111-8111-111111111111/resourceGroups/rg-northstar-connectivity/providers/Microsoft.Network/virtualNetworks/vnet-northstar-commerce"
+          },
+          "peeringState": "Connected"
+        }
+      },
+      {
+        "id": "/subscriptions/11111111-1111-4111-8111-111111111111/resourceGroups/rg-northstar-connectivity/providers/Microsoft.Network/virtualNetworks/vnet-northstar-hub/virtualNetworkPeerings/hub-to-shared-transit",
+        "name": "hub-to-shared-transit",
+        "type": "Microsoft.Network/virtualNetworks/virtualNetworkPeerings",
+        "location": "westeurope",
+        "properties": {
+          "remoteVirtualNetwork": {
+            "id": "/subscriptions/22222222-2222-4222-8222-222222222222/resourceGroups/rg-northstar-shared-connectivity/providers/Microsoft.Network/virtualNetworks/shared-transit-vnet"
+          },
+          "peeringState": "Connected"
+        }
+      }
+    ]
+  },
+  "/subscriptions/11111111-1111-4111-8111-111111111111/resourceGroups/rg-northstar-connectivity/providers/Microsoft.Network/virtualNetworks/vnet-northstar-commerce/subnets?api-version=2024-05-01": {
+    "value": [
+      {
+        "id": "/subscriptions/11111111-1111-4111-8111-111111111111/resourceGroups/rg-northstar-connectivity/providers/Microsoft.Network/virtualNetworks/vnet-northstar-commerce/subnets/snet-apps",
+        "name": "snet-apps",
+        "type": "Microsoft.Network/virtualNetworks/subnets",
+        "location": "westeurope",
+        "properties": {
+          "addressPrefix": "10.25.1.0/24",
+          "networkSecurityGroup": {
+            "id": "/subscriptions/11111111-1111-4111-8111-111111111111/resourceGroups/rg-northstar-connectivity/providers/Microsoft.Network/networkSecurityGroups/nsg-commerce-workers"
+          },
+          "routeTable": {
+            "id": "/subscriptions/11111111-1111-4111-8111-111111111111/resourceGroups/rg-northstar-connectivity/providers/Microsoft.Network/routeTables/rt-to-northstar-hub"
+          },
+          "ipConfigurations": [
+            {
+              "id": "/subscriptions/11111111-1111-4111-8111-111111111111/resourceGroups/rg-northstar-data/providers/Microsoft.Network/privateEndpoints/pe-fulfillment-sql"
+            }
+          ]
+        }
+      },
+      {
+        "id": "/subscriptions/11111111-1111-4111-8111-111111111111/resourceGroups/rg-northstar-connectivity/providers/Microsoft.Network/virtualNetworks/vnet-northstar-commerce/subnets/snet-private-links",
+        "name": "snet-private-links",
+        "type": "Microsoft.Network/virtualNetworks/subnets",
+        "location": "westeurope",
+        "properties": {
+          "addressPrefix": "10.25.2.0/24"
+        }
+      }
+    ]
+  },
+  "/subscriptions/11111111-1111-4111-8111-111111111111/resourceGroups/rg-northstar-connectivity/providers/Microsoft.Network/virtualNetworks/vnet-northstar-commerce/virtualNetworkPeerings?api-version=2024-05-01": {
+    "value": [
+      {
+        "id": "/subscriptions/11111111-1111-4111-8111-111111111111/resourceGroups/rg-northstar-connectivity/providers/Microsoft.Network/virtualNetworks/vnet-northstar-commerce/virtualNetworkPeerings/commerce-to-hub",
+        "name": "commerce-to-hub",
+        "type": "Microsoft.Network/virtualNetworks/virtualNetworkPeerings",
+        "location": "westeurope",
+        "properties": {
+          "remoteVirtualNetwork": {
+            "id": "/subscriptions/11111111-1111-4111-8111-111111111111/resourceGroups/rg-northstar-connectivity/providers/Microsoft.Network/virtualNetworks/vnet-northstar-hub"
+          },
+          "peeringState": "Connected"
+        }
+      }
+    ]
+  },
+  "/subscriptions/11111111-1111-4111-8111-111111111111/resourceGroups/rg-northstar-commerce/providers/Microsoft.Web/sites/order-routing-api/slots?api-version=2024-04-01": {
+    "value": [
+      {
+        "id": "/subscriptions/11111111-1111-4111-8111-111111111111/resourceGroups/rg-northstar-commerce/providers/Microsoft.Web/sites/order-routing-api/slots/staging",
+        "name": "staging",
+        "type": "Microsoft.Web/sites/slots",
+        "location": "westeurope",
+        "properties": {
+          "serverFarmId": "/subscriptions/11111111-1111-4111-8111-111111111111/resourceGroups/rg-northstar-commerce/providers/Microsoft.Web/serverfarms/asp-northstar-commerce",
+          "virtualNetworkSubnetId": "/subscriptions/11111111-1111-4111-8111-111111111111/resourceGroups/rg-northstar-connectivity/providers/Microsoft.Network/virtualNetworks/vnet-northstar-commerce/subnets/snet-apps"
+        },
+        "kind": "app,linux"
+      }
+    ]
+  },
+  "/subscriptions/11111111-1111-4111-8111-111111111111/resourceGroups/rg-northstar-commerce/providers/Microsoft.App/containerApps/fulfillment-worker/revisions?api-version=2024-03-01": {
+    "value": [
+      {
+        "id": "/subscriptions/11111111-1111-4111-8111-111111111111/resourceGroups/rg-northstar-commerce/providers/Microsoft.App/containerApps/fulfillment-worker/revisions/fulfillment-worker--000042",
+        "name": "fulfillment-worker--000042",
+        "type": "Microsoft.App/containerApps/revisions",
+        "location": "westeurope",
+        "properties": {
+          "active": true,
+          "replicas": 3
+        }
+      }
+    ]
+  },
+  "/subscriptions/11111111-1111-4111-8111-111111111111/resourceGroups/rg-northstar-data/providers/Microsoft.Sql/servers/sql-northstar-fulfillment/databases?api-version=2023-08-01": {
+    "value": [
+      {
+        "id": "/subscriptions/11111111-1111-4111-8111-111111111111/resourceGroups/rg-northstar-data/providers/Microsoft.Sql/servers/sql-northstar-fulfillment/databases/fulfillment-db",
+        "name": "fulfillment-db",
+        "type": "Microsoft.Sql/servers/databases",
+        "location": "westeurope",
+        "properties": {
+          "zoneRedundant": true
+        },
+        "sku": {
+          "name": "GP_Gen5_4",
+          "tier": "GeneralPurpose"
+        }
+      }
+    ]
+  },
+  "/subscriptions/11111111-1111-4111-8111-111111111111/resourceGroups/rg-northstar-data/providers/Microsoft.Sql/servers/sql-northstar-fulfillment/elasticPools?api-version=2023-08-01": null,
+  "/subscriptions/11111111-1111-4111-8111-111111111111/resourceGroups/rg-northstar-data/providers/Microsoft.Storage/storageAccounts/stnorthstarevidence/blobServices?api-version=2023-05-01": {
+    "value": [
+      {
+        "id": "/subscriptions/11111111-1111-4111-8111-111111111111/resourceGroups/rg-northstar-data/providers/Microsoft.Storage/storageAccounts/stnorthstarevidence/blobServices/default",
+        "name": "default",
+        "type": "Microsoft.Storage/storageAccounts/blobServices",
+        "location": "westeurope",
+        "properties": {}
+      }
+    ]
+  },
+  "/subscriptions/11111111-1111-4111-8111-111111111111/resourceGroups/rg-northstar-data/providers/Microsoft.Storage/storageAccounts/stnorthstarevidence/blobServices/default/containers?api-version=2023-05-01": {
+    "value": [
+      {
+        "id": "/subscriptions/11111111-1111-4111-8111-111111111111/resourceGroups/rg-northstar-data/providers/Microsoft.Storage/storageAccounts/stnorthstarevidence/blobServices/default/containers/dispatch-evidence",
+        "name": "dispatch-evidence",
+        "type": "Microsoft.Storage/storageAccounts/blobServices/containers",
+        "location": "westeurope",
+        "properties": {}
+      }
+    ]
+  },
+  "/subscriptions/11111111-1111-4111-8111-111111111111/resourceGroups/rg-northstar-data/providers/Microsoft.Storage/storageAccounts/stnorthstarevidence/fileServices?api-version=2023-05-01": {
+    "value": [
+      {
+        "id": "/subscriptions/11111111-1111-4111-8111-111111111111/resourceGroups/rg-northstar-data/providers/Microsoft.Storage/storageAccounts/stnorthstarevidence/fileServices/default",
+        "name": "default",
+        "type": "Microsoft.Storage/storageAccounts/fileServices",
+        "location": "westeurope",
+        "properties": {}
+      }
+    ]
+  },
+  "/subscriptions/11111111-1111-4111-8111-111111111111/resourceGroups/rg-northstar-data/providers/Microsoft.Storage/storageAccounts/stnorthstarevidence/fileServices/default/shares?api-version=2023-05-01": {
+    "value": [
+      {
+        "id": "/subscriptions/11111111-1111-4111-8111-111111111111/resourceGroups/rg-northstar-data/providers/Microsoft.Storage/storageAccounts/stnorthstarevidence/fileServices/default/shares/warehouse-exports",
+        "name": "warehouse-exports",
+        "type": "Microsoft.Storage/storageAccounts/fileServices/shares",
+        "location": "westeurope",
+        "properties": {}
+      }
+    ]
+  },
+  "/subscriptions/11111111-1111-4111-8111-111111111111/resourceGroups/rg-northstar-data/providers/Microsoft.Storage/storageAccounts/stnorthstarevidence/queueServices?api-version=2023-05-01": {
+    "value": [
+      {
+        "id": "/subscriptions/11111111-1111-4111-8111-111111111111/resourceGroups/rg-northstar-data/providers/Microsoft.Storage/storageAccounts/stnorthstarevidence/queueServices/default",
+        "name": "default",
+        "type": "Microsoft.Storage/storageAccounts/queueServices",
+        "location": "westeurope",
+        "properties": {}
+      }
+    ]
+  },
+  "/subscriptions/11111111-1111-4111-8111-111111111111/resourceGroups/rg-northstar-data/providers/Microsoft.Storage/storageAccounts/stnorthstarevidence/queueServices/default/queues?api-version=2023-05-01": {
+    "value": [
+      {
+        "id": "/subscriptions/11111111-1111-4111-8111-111111111111/resourceGroups/rg-northstar-data/providers/Microsoft.Storage/storageAccounts/stnorthstarevidence/queueServices/default/queues/manifest-retry",
+        "name": "manifest-retry",
+        "type": "Microsoft.Storage/storageAccounts/queueServices/queues",
+        "location": "westeurope",
+        "properties": {}
+      }
+    ]
+  },
+  "/subscriptions/11111111-1111-4111-8111-111111111111/resourceGroups/rg-northstar-data/providers/Microsoft.Storage/storageAccounts/stnorthstarevidence/tableServices?api-version=2023-05-01": {
+    "value": [
+      {
+        "id": "/subscriptions/11111111-1111-4111-8111-111111111111/resourceGroups/rg-northstar-data/providers/Microsoft.Storage/storageAccounts/stnorthstarevidence/tableServices/default",
+        "name": "default",
+        "type": "Microsoft.Storage/storageAccounts/tableServices",
+        "location": "westeurope",
+        "properties": {}
+      }
+    ]
+  },
+  "/subscriptions/11111111-1111-4111-8111-111111111111/resourceGroups/rg-northstar-data/providers/Microsoft.Storage/storageAccounts/stnorthstarevidence/tableServices/default/tables?api-version=2023-05-01": {
+    "value": [
+      {
+        "id": "/subscriptions/11111111-1111-4111-8111-111111111111/resourceGroups/rg-northstar-data/providers/Microsoft.Storage/storageAccounts/stnorthstarevidence/tableServices/default/tables/dispatchIndex",
+        "name": "dispatchIndex",
+        "type": "Microsoft.Storage/storageAccounts/tableServices/tables",
+        "location": "westeurope",
+        "properties": {}
+      }
+    ]
+  },
+  "/subscriptions/11111111-1111-4111-8111-111111111111/resourceGroups/rg-northstar-messaging/providers/Microsoft.ServiceBus/namespaces/sb-northstar-orders/queues?api-version=2024-01-01": {
+    "value": [
+      {
+        "id": "/subscriptions/11111111-1111-4111-8111-111111111111/resourceGroups/rg-northstar-messaging/providers/Microsoft.ServiceBus/namespaces/sb-northstar-orders/queues/order-intake",
+        "name": "order-intake",
+        "type": "Microsoft.ServiceBus/namespaces/queues",
+        "location": "westeurope",
+        "properties": {
+          "requiresDuplicateDetection": true,
+          "maxDeliveryCount": 8
+        }
+      },
+      {
+        "id": "/subscriptions/11111111-1111-4111-8111-111111111111/resourceGroups/rg-northstar-messaging/providers/Microsoft.ServiceBus/namespaces/sb-northstar-orders/queues/stock-adjustments",
+        "name": "stock-adjustments",
+        "type": "Microsoft.ServiceBus/namespaces/queues",
+        "location": "westeurope",
+        "properties": {
+          "requiresSession": true
+        }
+      }
+    ]
+  },
+  "/subscriptions/11111111-1111-4111-8111-111111111111/resourceGroups/rg-northstar-messaging/providers/Microsoft.ServiceBus/namespaces/sb-northstar-orders/topics?api-version=2024-01-01": {
+    "value": [
+      {
+        "id": "/subscriptions/11111111-1111-4111-8111-111111111111/resourceGroups/rg-northstar-messaging/providers/Microsoft.ServiceBus/namespaces/sb-northstar-orders/topics/order-events",
+        "name": "order-events",
+        "type": "Microsoft.ServiceBus/namespaces/topics",
+        "location": "westeurope",
+        "properties": {
+          "requiresDuplicateDetection": true
+        }
+      }
+    ],
+    "nextLink": "https://management.azure.com/subscriptions/11111111-1111-4111-8111-111111111111/resourceGroups/rg-northstar-messaging/providers/Microsoft.ServiceBus/namespaces/sb-northstar-orders/topics?api-version=2024-01-01&$skiptoken=page-two"
+  },
+  "/subscriptions/11111111-1111-4111-8111-111111111111/resourceGroups/rg-northstar-messaging/providers/Microsoft.ServiceBus/namespaces/sb-northstar-orders/topics?api-version=2024-01-01&$skiptoken=page-two": {
+    "value": [
+      {
+        "id": "/subscriptions/11111111-1111-4111-8111-111111111111/resourceGroups/rg-northstar-messaging/providers/Microsoft.ServiceBus/namespaces/sb-northstar-orders/topics/order-returns",
+        "name": "order-returns",
+        "type": "Microsoft.ServiceBus/namespaces/topics",
+        "location": "westeurope",
+        "properties": {}
+      }
+    ]
+  },
+  "/subscriptions/11111111-1111-4111-8111-111111111111/resourceGroups/rg-northstar-messaging/providers/Microsoft.ServiceBus/namespaces/sb-northstar-orders/topics/order-events/subscriptions?api-version=2024-01-01": {
+    "value": [
+      {
+        "id": "/subscriptions/11111111-1111-4111-8111-111111111111/resourceGroups/rg-northstar-messaging/providers/Microsoft.ServiceBus/namespaces/sb-northstar-orders/topics/order-events/subscriptions/warehouse-dispatch",
+        "name": "warehouse-dispatch",
+        "type": "Microsoft.ServiceBus/namespaces/topics/subscriptions",
+        "location": "westeurope",
+        "properties": {
+          "maxDeliveryCount": 12
+        }
+      },
+      {
+        "id": "/subscriptions/11111111-1111-4111-8111-111111111111/resourceGroups/rg-northstar-messaging/providers/Microsoft.ServiceBus/namespaces/sb-northstar-orders/topics/order-events/subscriptions/analytics-projection",
+        "name": "analytics-projection",
+        "type": "Microsoft.ServiceBus/namespaces/topics/subscriptions",
+        "location": "westeurope",
+        "properties": {
+          "maxDeliveryCount": 8
+        }
+      }
+    ]
+  },
+  "/subscriptions/11111111-1111-4111-8111-111111111111/resourceGroups/rg-northstar-messaging/providers/Microsoft.ServiceBus/namespaces/sb-northstar-orders/topics/order-returns/subscriptions?api-version=2024-01-01": {
+    "value": [
+      {
+        "id": "/subscriptions/11111111-1111-4111-8111-111111111111/resourceGroups/rg-northstar-messaging/providers/Microsoft.ServiceBus/namespaces/sb-northstar-orders/topics/order-returns/subscriptions/returns-reconciliation",
+        "name": "returns-reconciliation",
+        "type": "Microsoft.ServiceBus/namespaces/topics/subscriptions",
+        "location": "westeurope",
+        "properties": {
+          "maxDeliveryCount": 10
+        }
+      }
+    ]
+  },
+  "/subscriptions/11111111-1111-4111-8111-111111111111/resourceGroups/rg-northstar-messaging/providers/Microsoft.EventHub/namespaces/eh-northstar-telemetry/eventhubs?api-version=2024-01-01": {
+    "value": [
+      {
+        "id": "/subscriptions/11111111-1111-4111-8111-111111111111/resourceGroups/rg-northstar-messaging/providers/Microsoft.EventHub/namespaces/eh-northstar-telemetry/eventhubs/equipment-telemetry",
+        "name": "equipment-telemetry",
+        "type": "Microsoft.EventHub/namespaces/eventhubs",
+        "location": "westeurope",
+        "properties": {
+          "partitionCount": 8
+        }
+      }
+    ]
+  },
+  "/subscriptions/11111111-1111-4111-8111-111111111111/resourceGroups/rg-northstar-messaging/providers/Microsoft.EventHub/namespaces/eh-northstar-telemetry/eventhubs/equipment-telemetry/consumerGroups?api-version=2024-01-01": {
+    "value": [
+      {
+        "id": "/subscriptions/11111111-1111-4111-8111-111111111111/resourceGroups/rg-northstar-messaging/providers/Microsoft.EventHub/namespaces/eh-northstar-telemetry/eventhubs/equipment-telemetry/consumerGroups/telemetry-normalizer",
+        "name": "telemetry-normalizer",
+        "type": "Microsoft.EventHub/namespaces/eventhubs/consumerGroups",
+        "location": "westeurope",
+        "properties": {}
+      }
+    ]
+  },
+  "/subscriptions/11111111-1111-4111-8111-111111111111/resourceGroups/rg-northstar-commerce/providers/Microsoft.Cdn/profiles/afd-northstar-commerce/afdEndpoints?api-version=2024-02-01": {
+    "value": [
+      {
+        "id": "/subscriptions/11111111-1111-4111-8111-111111111111/resourceGroups/rg-northstar-commerce/providers/Microsoft.Cdn/profiles/afd-northstar-commerce/afdEndpoints/northstar-storefront",
+        "name": "northstar-storefront",
+        "type": "Microsoft.Cdn/profiles/afdEndpoints",
+        "location": "westeurope",
+        "properties": {
+          "enabledState": "Enabled"
+        }
+      }
+    ]
+  },
+  "/subscriptions/11111111-1111-4111-8111-111111111111/resourceGroups/rg-northstar-commerce/providers/Microsoft.Cdn/profiles/afd-northstar-commerce/originGroups?api-version=2024-02-01": {
+    "value": [
+      {
+        "id": "/subscriptions/11111111-1111-4111-8111-111111111111/resourceGroups/rg-northstar-commerce/providers/Microsoft.Cdn/profiles/afd-northstar-commerce/originGroups/storefront-backends",
+        "name": "storefront-backends",
+        "type": "Microsoft.Cdn/profiles/originGroups",
+        "location": "westeurope",
+        "properties": {}
+      }
+    ]
+  },
+  "/subscriptions/11111111-1111-4111-8111-111111111111/resourceGroups/rg-northstar-commerce/providers/Microsoft.Cdn/profiles/afd-northstar-commerce/afdEndpoints/northstar-storefront/routes?api-version=2024-02-01": {
+    "value": [
+      {
+        "id": "/subscriptions/11111111-1111-4111-8111-111111111111/resourceGroups/rg-northstar-commerce/providers/Microsoft.Cdn/profiles/afd-northstar-commerce/afdEndpoints/northstar-storefront/routes/orders-route",
+        "name": "orders-route",
+        "type": "Microsoft.Cdn/profiles/afdEndpoints/routes",
+        "location": "westeurope",
+        "properties": {
+          "originGroup": {
+            "id": "/subscriptions/11111111-1111-4111-8111-111111111111/resourceGroups/rg-northstar-commerce/providers/Microsoft.Cdn/profiles/afd-northstar-commerce/originGroups/storefront-backends"
+          },
+          "httpsRedirect": "Enabled",
+          "patternsToMatch": [
+            "/orders/*"
+          ]
+        }
+      }
+    ]
+  },
+  "/subscriptions/11111111-1111-4111-8111-111111111111/resourceGroups/rg-northstar-commerce/providers/Microsoft.Cdn/profiles/afd-northstar-commerce/originGroups/storefront-backends/origins?api-version=2024-02-01": {
+    "value": [
+      {
+        "id": "/subscriptions/11111111-1111-4111-8111-111111111111/resourceGroups/rg-northstar-commerce/providers/Microsoft.Cdn/profiles/afd-northstar-commerce/originGroups/storefront-backends/origins/order-routing-origin",
+        "name": "order-routing-origin",
+        "type": "Microsoft.Cdn/profiles/originGroups/origins",
+        "location": "westeurope",
+        "properties": {
+          "hostName": "order-routing-api.azurewebsites.net",
+          "azureOrigin": {
+            "id": "/subscriptions/11111111-1111-4111-8111-111111111111/resourceGroups/rg-northstar-commerce/providers/Microsoft.Web/sites/order-routing-api"
+          }
+        }
+      }
+    ]
+  },
+  "/subscriptions/11111111-1111-4111-8111-111111111111/resourceGroups/rg-northstar-monitoring/providers/Microsoft.Insights/activityLogAlerts?api-version=2020-10-01": {
+    "value": [
+      {
+        "id": "/subscriptions/11111111-1111-4111-8111-111111111111/resourceGroups/rg-northstar-monitoring/providers/Microsoft.Insights/activityLogAlerts/alert-connectivity-change",
+        "name": "alert-connectivity-change",
+        "type": "Microsoft.Insights/activityLogAlerts",
+        "location": "westeurope",
+        "properties": {
+          "actions": {
+            "actionGroups": [
+              {
+                "actionGroupId": "/subscriptions/11111111-1111-4111-8111-111111111111/resourceGroups/rg-northstar-monitoring/providers/Microsoft.Insights/actionGroups/ag-northstar-operations"
+              }
+            ]
+          },
+          "scopes": [
+            "/subscriptions/11111111-1111-4111-8111-111111111111/resourceGroups/rg-northstar-connectivity/providers/Microsoft.Network/virtualNetworkGateways/vgw-northstar-hub"
+          ]
+        }
+      }
+    ]
+  },
+  "/subscriptions/11111111-1111-4111-8111-111111111111/providers/Microsoft.Authorization/roleAssignments?api-version=2022-04-01&$filter=atScope()": {
+    "value": [
+      {
+        "id": "/subscriptions/11111111-1111-4111-8111-111111111111/providers/Microsoft.Authorization/roleAssignments/55555555-5555-4555-8555-555555555555",
+        "type": "Microsoft.Authorization/roleAssignments",
+        "name": "55555555-5555-4555-8555-555555555555",
+        "properties": {
+          "roleDefinitionId": "/subscriptions/11111111-1111-4111-8111-111111111111/providers/Microsoft.Authorization/roleDefinitions/66666666-6666-4666-8666-666666666666",
+          "principalId": "44444444-4444-4444-8444-444444444444",
+          "scope": "/subscriptions/11111111-1111-4111-8111-111111111111"
+        }
+      },
+      {
+        "id": "/subscriptions/33333333-3333-4333-8333-333333333333/providers/Microsoft.Authorization/roleAssignments/55555555-5555-4555-8555-555555555555",
+        "type": "Microsoft.Authorization/roleAssignments",
+        "name": "55555555-5555-4555-8555-555555555555",
+        "properties": {
+          "roleDefinitionId": "/subscriptions/11111111-1111-4111-8111-111111111111/providers/Microsoft.Authorization/roleDefinitions/66666666-6666-4666-8666-666666666666",
+          "principalId": "44444444-4444-4444-8444-444444444444",
+          "scope": "/subscriptions/11111111-1111-4111-8111-111111111111"
+        }
+      }
+    ]
+  },
+  "/subscriptions/11111111-1111-4111-8111-111111111111/providers/Microsoft.Authorization/policyAssignments?api-version=2025-03-01&$filter=atExactScope()": {
+    "value": [
+      {
+        "id": "/subscriptions/11111111-1111-4111-8111-111111111111/providers/Microsoft.Authorization/policyAssignments/require-private-data",
+        "type": "Microsoft.Authorization/policyAssignments",
+        "name": "require-private-data",
+        "properties": {
+          "policyDefinitionId": "/subscriptions/11111111-1111-4111-8111-111111111111/providers/Microsoft.Authorization/policyDefinitions/restrict-data-public-access",
+          "scope": "/subscriptions/11111111-1111-4111-8111-111111111111"
+        }
+      }
+    ]
+  },
+  "/subscriptions/11111111-1111-4111-8111-111111111111/providers/Microsoft.Consumption/budgets?api-version=2024-08-01": {
+    "value": [
+      {
+        "id": "/subscriptions/11111111-1111-4111-8111-111111111111/providers/Microsoft.Consumption/budgets/northstar-monthly",
+        "type": "Microsoft.Consumption/budgets",
+        "name": "northstar-monthly",
+        "properties": {
+          "category": "Cost",
+          "amount": 12500,
+          "timeGrain": "Monthly"
+        }
+      }
+    ]
+  },
+  "/subscriptions/11111111-1111-4111-8111-111111111111/providers/Microsoft.Insights/diagnosticSettings?api-version=2021-05-01-preview": {
+    "value": [
+      {
+        "id": "/subscriptions/11111111-1111-4111-8111-111111111111/providers/Microsoft.Insights/diagnosticSettings/export-subscription-activity",
+        "type": "Microsoft.Insights/diagnosticSettings",
+        "name": "export-subscription-activity",
+        "properties": {
+          "workspaceId": "/subscriptions/22222222-2222-4222-8222-222222222222/resourceGroups/rg-northstar-shared-observability/providers/Microsoft.OperationalInsights/workspaces/group-audit-law",
+          "storageAccountId": "/subscriptions/11111111-1111-4111-8111-111111111111/resourceGroups/rg-northstar-data/providers/Microsoft.Storage/storageAccounts/stnorthstarevidence",
+          "logs": [
+            {
+              "category": "Administrative",
+              "enabled": true
+            }
+          ]
+        }
+      }
+    ]
+  }
+}

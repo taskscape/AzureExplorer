@@ -25,6 +25,23 @@ dotnet run --project src/Visualiser --no-launch-profile
 
 The browser refreshes when the snapshot changes. The capture time is shown in the sidebar. If a later capture is unavailable or invalid, the visualiser keeps the last usable capture in memory and shows its status. The collector writes successful captures atomically and pins each collection pass to the subscription it resolved at the start.
 
+You can also capture from the browser. **Refresh Azure** runs the same collection with Azure CLI under the visualiser's own process account and publishes the result to the configured snapshot path. It does not send anything to OpenAI.
+
+## Run the tests and open the simulated topology
+
+```powershell
+./scripts/runtests.ps1
+./scripts/showtests.ps1 -OpenBrowser
+```
+
+The test script builds the xUnit project, installs Playwright's headless Chromium when needed, and runs the collector, document analysis, snapshot and browser tests. Use `-SkipBrowserInstall` with an existing Playwright Chromium installation, or `-Filter 'FullyQualifiedName~CollectorTests'` to run one test class. The first restore or browser installation can require internet access.
+
+The visualiser script runs the Northstar Distribution example at [http://127.0.0.1:5165](http://127.0.0.1:5165). Use `-Port` to choose another local port or press Ctrl+C to stop the server. The example uses an isolated temporary snapshot, documentation folder and analysis cache. Both scripts replay synthetic Azure CLI and model responses. Azure sign-in and an OpenAI key are unnecessary.
+
+Start with **Overview** to see the Azure groups and on-premises sites. Open **Warsaw Fulfillment Systems** to trace Service Bus deliveries and inventory deltas in opposite directions. **Resource map** shows the documented order flow between App Service, Service Bus, Container Apps and SQL. Switch to **Azure only** to compare it with the ARM inventory, then restore **Azure + documentation** and select a node to inspect the quoted evidence. The example includes a simulated SQL elastic pool collection failure so the partial capture notice can be inspected.
+
+The [Azure CLI fixtures](tests/AzureArchitecture.Tests/Fixtures/AzureCli) contain the account, group, inventory, resource detail, provider metadata and ARM collection responses. The [source documents](tests/AzureArchitecture.Tests/Fixtures/Documentation) cover on-premises integration, the order pipeline and recovery procedures. [Simulated analysis responses](tests/AzureArchitecture.Tests/Fixtures/document-analysis.json) supply document quotes and endpoints to the application's evidence validator.
+
 ## Explore the map
 
 - Use the sun or moon button in the header to switch themes. The visualiser starts in dark mode and remembers your choice in the browser.
@@ -42,13 +59,15 @@ The collector reads the ARM inventory, provider resource details, embedded child
 
 Put documents in `data/documentation` or set a different folder. The reader searches subdirectories and accepts plain text, Markdown, reStructuredText, AsciiDoc, JSON, YAML, XML, CSV, Bicep, Terraform, Mermaid, PlantUML and Word documents. Word extraction uses the text in the main body. Files over 256 KiB and files beyond the first 100 supported readable documents are skipped. Use resource names, ARM IDs or group names in the documentation to help match the right endpoints.
 
-Make `OPENAI_API_KEY` available to the visualiser process through your environment or secret manager, then click **Refresh Azure & analyse documents**. The visualiser uses Azure CLI under its own process account to capture the default subscription and publish it to the configured snapshot path. If capture fails, document analysis uses the last available snapshot or runs with an empty Azure inventory. Analysis sends excerpts, the selected subscription ID and a shortlist of Azure resource details, including ARM IDs, to the OpenAI Responses API. Only place documentation approved for this processing in the configured folder.
+Make `OPENAI_API_KEY` available to the visualiser process through your environment or secret manager, then click **Analyse documents**. Analysis matches documents against the current snapshot, or runs with an empty Azure inventory when no snapshot is available. Analysis sends excerpts, the selected subscription ID and a shortlist of Azure resource details, including ARM IDs, to the OpenAI Responses API. Only place documentation approved for this processing in the configured folder.
 
 Documents can identify named groups and systems in other subscriptions, on-premises networks, other clouds and SaaS platforms. Include the system name and its scope or group, and describe what depends on it or which way data moves. For example, “The Azure app `orders-api` sends shipment events to `Dispatch Gateway` in the on-premises `Warehouse Systems` group.” External systems with no stated group appear under **External systems**. A quoted ARM ID lets the visualiser reuse an existing Azure reference and identify its subscription group.
 
-The inspector shows the source document and a verbatim quote for discovered groups, systems and links. The visualiser caches extraction results in memory. Relevant inventory or document changes clear stale results. If analysis fails, the Azure map stays usable and the visualiser reports the failure.
+The inspector shows the source document and a verbatim quote for discovered groups, systems and links. If analysis fails, the Azure map stays usable and the visualiser reports the failure.
 
-Switch between **Azure only** and **Azure + documentation** to hide or show the documented groups, resources and links. With an empty documentation folder, **Refresh Azure** updates the snapshot.
+The visualiser saves each extraction result in an `analysis-cache` folder beside the snapshot, keyed by a hash of the complete request. Unchanged documents reuse saved results without another API call, including after a restart. A change to a document, the matching Azure inventory, the model or the extraction prompt sends a new request. Delete the folder to force a fresh analysis. The folder holds quotes from your documents, so protect it as you would the documentation.
+
+Switch between **Azure only** and **Azure + documentation** to hide or show the documented groups, resources and links.
 
 Enable `Architecture__AutoAnalyse=true` to submit changed documents automatically. The default is manual analysis. No credentials are included in the solution or the browser bundle.
 
@@ -60,6 +79,7 @@ Settings can be overridden with environment variables or standard ASP.NET Core c
 | --- | --- | --- |
 | `Architecture__SnapshotPath` | `data/snapshot.json` | Snapshot file watched by the visualiser |
 | `Architecture__DocumentationPath` | `data/documentation` | Documentation folder |
+| `Architecture__AnalysisCachePath` | `analysis-cache` beside the snapshot | Saved document analysis results |
 | `Architecture__RefreshSeconds` | `3` | Local file polling interval in seconds |
 | `Architecture__AutoAnalyse` | `false` | Analyse changed input without a button click |
 | `OpenAI__Model` | `gpt-4.1-mini` | Responses API model with Structured Outputs support |

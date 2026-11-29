@@ -1,0 +1,148 @@
+[
+  {
+    "id": "/subscriptions/11111111-1111-4111-8111-111111111111/resourceGroups/rg-northstar-connectivity/providers/Microsoft.Network/networkSecurityGroups/nsg-commerce-workers",
+    "name": "nsg-commerce-workers",
+    "type": "Microsoft.Network/networkSecurityGroups",
+    "location": "westeurope"
+  },
+  {
+    "id": "/subscriptions/11111111-1111-4111-8111-111111111111/resourceGroups/rg-northstar-connectivity/providers/Microsoft.Network/routeTables/rt-to-northstar-hub",
+    "name": "rt-to-northstar-hub",
+    "type": "Microsoft.Network/routeTables",
+    "location": "westeurope"
+  },
+  {
+    "id": "/subscriptions/11111111-1111-4111-8111-111111111111/resourceGroups/rg-northstar-connectivity/providers/Microsoft.Network/virtualNetworks/vnet-northstar-hub",
+    "name": "vnet-northstar-hub",
+    "type": "Microsoft.Network/virtualNetworks",
+    "location": "westeurope"
+  },
+  {
+    "id": "/subscriptions/11111111-1111-4111-8111-111111111111/resourceGroups/rg-northstar-connectivity/providers/Microsoft.Network/virtualNetworks/vnet-northstar-commerce",
+    "name": "vnet-northstar-commerce",
+    "type": "Microsoft.Network/virtualNetworks",
+    "location": "westeurope"
+  },
+  {
+    "id": "/subscriptions/11111111-1111-4111-8111-111111111111/resourceGroups/rg-northstar-data/providers/Microsoft.Network/privateEndpoints/pe-fulfillment-sql",
+    "name": "pe-fulfillment-sql",
+    "type": "Microsoft.Network/privateEndpoints",
+    "location": "westeurope"
+  },
+  {
+    "id": "/subscriptions/11111111-1111-4111-8111-111111111111/resourceGroups/rg-northstar-connectivity/providers/Microsoft.Network/virtualNetworkGateways/vgw-northstar-hub",
+    "name": "vgw-northstar-hub",
+    "type": "Microsoft.Network/virtualNetworkGateways",
+    "location": "westeurope"
+  },
+  {
+    "id": "/subscriptions/11111111-1111-4111-8111-111111111111/resourceGroups/rg-northstar-identity/providers/Microsoft.ManagedIdentity/userAssignedIdentities/id-northstar-commerce",
+    "name": "id-northstar-commerce",
+    "type": "Microsoft.ManagedIdentity/userAssignedIdentities",
+    "location": "westeurope"
+  },
+  {
+    "id": "/subscriptions/11111111-1111-4111-8111-111111111111/resourceGroups/rg-northstar-monitoring/providers/Microsoft.OperationalInsights/workspaces/law-northstar-operations",
+    "name": "law-northstar-operations",
+    "type": "Microsoft.OperationalInsights/workspaces",
+    "location": "westeurope"
+  },
+  {
+    "id": "/subscriptions/11111111-1111-4111-8111-111111111111/resourceGroups/rg-northstar-commerce/providers/Microsoft.Insights/components/appi-order-routing",
+    "name": "appi-order-routing",
+    "type": "Microsoft.Insights/components",
+    "location": "westeurope",
+    "kind": "web"
+  },
+  {
+    "id": "/subscriptions/11111111-1111-4111-8111-111111111111/resourceGroups/rg-northstar-commerce/providers/Microsoft.Web/serverfarms/asp-northstar-commerce",
+    "name": "asp-northstar-commerce",
+    "type": "Microsoft.Web/serverfarms",
+    "location": "westeurope",
+    "kind": "linux",
+    "sku": {
+      "name": "P1v3",
+      "tier": "PremiumV3"
+    }
+  },
+  {
+    "id": "/subscriptions/11111111-1111-4111-8111-111111111111/resourceGroups/rg-northstar-commerce/providers/Microsoft.Web/sites/order-routing-api",
+    "name": "order-routing-api",
+    "type": "Microsoft.Web/sites",
+    "location": "westeurope",
+    "kind": "app,linux",
+    "identity": {
+      "type": "UserAssigned",
+      "userAssignedIdentities": {
+        "/subscriptions/11111111-1111-4111-8111-111111111111/resourceGroups/rg-northstar-identity/providers/Microsoft.ManagedIdentity/userAssignedIdentities/id-northstar-commerce": {}
+      }
+    }
+  },
+  {
+    "id": "/subscriptions/11111111-1111-4111-8111-111111111111/resourceGroups/rg-northstar-commerce/providers/Microsoft.App/managedEnvironments/cae-order-processing",
+    "name": "cae-order-processing",
+    "type": "Microsoft.App/managedEnvironments",
+    "location": "westeurope"
+  },
+  {
+    "id": "/subscriptions/11111111-1111-4111-8111-111111111111/resourceGroups/rg-northstar-commerce/providers/Microsoft.App/containerApps/fulfillment-worker",
+    "name": "fulfillment-worker",
+    "type": "Microsoft.App/containerApps",
+    "location": "westeurope"
+  },
+  {
+    "id": "/subscriptions/11111111-1111-4111-8111-111111111111/resourceGroups/rg-northstar-data/providers/Microsoft.Sql/servers/sql-northstar-fulfillment",
+    "name": "sql-northstar-fulfillment",
+    "type": "Microsoft.Sql/servers",
+    "location": "westeurope"
+  },
+  {
+    "id": "/subscriptions/11111111-1111-4111-8111-111111111111/resourceGroups/rg-northstar-data/providers/Microsoft.Storage/storageAccounts/stnorthstarevidence",
+    "name": "stnorthstarevidence",
+    "type": "Microsoft.Storage/storageAccounts",
+    "location": "westeurope",
+    "kind": "StorageV2",
+    "sku": {
+      "name": "Standard_ZRS"
+    }
+  },
+  {
+    "id": "/subscriptions/11111111-1111-4111-8111-111111111111/resourceGroups/rg-northstar-messaging/providers/Microsoft.ServiceBus/namespaces/sb-northstar-orders",
+    "name": "sb-northstar-orders",
+    "type": "Microsoft.ServiceBus/namespaces",
+    "location": "westeurope",
+    "sku": {
+      "name": "Premium"
+    }
+  },
+  {
+    "id": "/subscriptions/11111111-1111-4111-8111-111111111111/resourceGroups/rg-northstar-messaging/providers/Microsoft.EventHub/namespaces/eh-northstar-telemetry",
+    "name": "eh-northstar-telemetry",
+    "type": "Microsoft.EventHub/namespaces",
+    "location": "westeurope",
+    "sku": {
+      "name": "Standard"
+    }
+  },
+  {
+    "id": "/subscriptions/11111111-1111-4111-8111-111111111111/resourceGroups/rg-northstar-commerce/providers/Microsoft.Cdn/profiles/afd-northstar-commerce",
+    "name": "afd-northstar-commerce",
+    "type": "Microsoft.Cdn/profiles",
+    "location": "westeurope",
+    "sku": {
+      "name": "Premium_AzureFrontDoor"
+    }
+  },
+  {
+    "id": "/subscriptions/11111111-1111-4111-8111-111111111111/resourceGroups/rg-northstar-monitoring/providers/Microsoft.Insights/actionGroups/ag-northstar-operations",
+    "name": "ag-northstar-operations",
+    "type": "Microsoft.Insights/actionGroups",
+    "location": "westeurope"
+  },
+  {
+    "id": "/subscriptions/11111111-1111-4111-8111-111111111111/resourceGroups/rg-northstar-monitoring/providers/Microsoft.Insights/activityLogAlerts/alert-connectivity-change",
+    "name": "alert-connectivity-change",
+    "type": "Microsoft.Insights/activityLogAlerts",
+    "location": "westeurope"
+  }
+]

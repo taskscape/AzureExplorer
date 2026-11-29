@@ -1,0 +1,56 @@
+using System.Collections.Concurrent;
+using System.Net;
+using System.Net.Http.Json;
+using System.Text.Json;
+using System.Text.Json.Nodes;
+using AzureArchitecture.Visualiser.Services;
+using Microsoft.Extensions.Configuration;
+
+namespace AzureArchitecture.Tests.Simulation;
+
+internal sealed class DocumentAnalysisReplay : HttpMessageHandler
+{
+    private readonly JsonElement responses = FixtureFiles.ReadJson("document-analysis.json");
+
+    public ConcurrentQueue<string> Requests { get; } = new();
+
+    public OpenAiTopologyExtractor CreateExtractor(HttpClient client, IConfiguration configuration) =>
+        new(client, configuration) { ReadApiKey = static () => "fixture-only" };
+
+    protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+    {
+        if (request.Method != HttpMethod.Post || request.RequestUri?.AbsoluteUri != "https://api.openai.com/v1/responses" ||
+            request.Headers.Authorization?.Parameter != "fixture-only" || request.Content is null)
+            throw new InvalidOperationException("Unexpected document analysis request.");
+
+        using var body = await JsonDocument.ParseAsync(await request.Content.ReadAsStreamAsync(cancellationToken),
+            cancellationToken: cancellationToken);
+        using var input = JsonDocument.Parse(body.RootElement.GetProperty("input").GetString()!);
+        var file = input.RootElement.GetProperty("file").GetString()!.Replace('\\', '/');
+        Requests.Enqueue(file);
+        var inventory = input.RootElement.GetProperty("inventory").EnumerateArray().ToArray();
+        var result = JsonNode.Parse(responses.GetProperty(file).GetRawText())!;
+        foreach (var link in result["links"]!.AsArray())
+        {
+            foreach (var endpoint in new[] { "from", "to" })
+            {
+                var reference = link![endpoint]!.GetValue<string>();
+                if (reference.StartsWith('@'))
+                {
+                    var match = inventory.SingleOrDefault(resource => resource.GetProperty("name").GetString() == reference[1..]);
+                    if (match.ValueKind != JsonValueKind.Undefined)
+                        link[endpoint] = match.GetProperty("key").GetString();
+                }
+            }
+        }
+
+        return new HttpResponseMessage(HttpStatusCode.OK)
+        {
+            Content = JsonContent.Create(new
+            {
+                status = "completed",
+                output = new[] { new { type = "message", content = new[] { new { type = "output_text", text = result.ToJsonString() } } } }
+            })
+        };
+    }
+}

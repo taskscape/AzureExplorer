@@ -1,0 +1,178 @@
+using System.IO.Compression;
+using System.Text.Json;
+using AzureArchitecture.Tests.Simulation;
+using AzureArchitecture.Topology;
+using AzureArchitecture.Visualiser.Services;
+using Microsoft.Extensions.Configuration;
+
+namespace AzureArchitecture.Tests;
+
+public sealed class DocumentationTests
+{
+    [Fact]
+    public async Task Reads_nested_markdown_and_word_and_reports_unreadable_supported_files()
+    {
+        using var directory = new TemporaryDirectory();
+        var nested = Path.Combine(directory.Path, "runbooks");
+        Directory.CreateDirectory(nested);
+        await File.WriteAllTextAsync(Path.Combine(nested, "main.MD"), "A hybrid runbook.");
+        await File.WriteAllTextAsync(Path.Combine(nested, "ignored.exe"), "Unsupported extension");
+        await File.WriteAllTextAsync(Path.Combine(nested, "empty.txt"), " \t\n");
+        await File.WriteAllTextAsync(Path.Combine(nested, "binary.json"), "before\0after");
+        await File.WriteAllBytesAsync(Path.Combine(nested, "large.yaml"), new byte[256 * 1024 + 1]);
+        await File.WriteAllTextAsync(Path.Combine(nested, "broken.docx"), "Invalid Word archive");
+        await using (var stream = File.Create(Path.Combine(nested, "handoff.docx")))
+        {
+            using var archive = new ZipArchive(stream, ZipArchiveMode.Create);
+            await using var writer = new StreamWriter(archive.CreateEntry("word/document.xml").Open());
+            await writer.WriteAsync("""
+                <w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+                  <w:body><w:p><w:r><w:t>Warehouse</w:t></w:r><w:r><w:t> Bridge</w:t></w:r></w:p>
+                  <w:p><w:r><w:t>Publishes adjustments.</w:t></w:r></w:p></w:body>
+                </w:document>
+                """);
+        }
+
+        var (documents, notice) = await ArchitectureDocumentReader.ReadAsync(directory.Path, CancellationToken.None);
+
+        Assert.Equal("4 document(s) skipped. Check format, access and size.", notice);
+        Assert.Collection(documents,
+            word => Assert.Equal(new ArchitectureDocument(Path.Combine("runbooks", "handoff.docx"), "Warehouse Bridge\nPublishes adjustments."), word),
+            markdown => Assert.Equal(new ArchitectureDocument(Path.Combine("runbooks", "main.MD"), "A hybrid runbook."), markdown));
+    }
+
+    [Fact]
+    public async Task Reads_at_most_one_hundred_supported_documents_in_stable_order()
+    {
+        using var directory = new TemporaryDirectory();
+        for (var index = 101; index >= 0; index--)
+            await File.WriteAllTextAsync(Path.Combine(directory.Path, $"{index:000}.md"), "Simulated instructions.");
+
+        var (documents, notice) = await ArchitectureDocumentReader.ReadAsync(directory.Path, CancellationToken.None);
+
+        Assert.Equal(100, documents.Length);
+        Assert.Equal("000.md", documents[0].Name);
+        Assert.Equal("099.md", documents[^1].Name);
+        Assert.Equal("2 document(s) skipped. Check format, access and size.", notice);
+    }
+
+    [Fact]
+    public async Task Merges_evidence_backed_document_flows_and_reuses_the_referenced_transit_network()
+    {
+        var snapshot = await new AzureCliReplay().CaptureAsync(CancellationToken.None);
+        var (docs, notice) = await ArchitectureDocumentReader.ReadAsync(Path.Combine(FixtureFiles.Root, "Documentation"), CancellationToken.None);
+        Assert.Null(notice);
+        using var replay = new DocumentAnalysisReplay();
+        using var client = new HttpClient(replay, disposeHandler: false);
+        var extractor = replay.CreateExtractor(client, new ConfigurationBuilder().Build());
+        var results = await Task.WhenAll(docs.Select(document => extractor.AnalyseAsync(document, snapshot.Resources,
+            snapshot.SubscriptionId, CancellationToken.None)));
+        var topology = DocumentTopology.Merge(results.Concat(results));
+
+        Assert.Equal(3, replay.Requests.Count);
+        Assert.Equal(6, topology.Groups.Length);
+        Assert.Equal(10, topology.Resources.Length);
+        Assert.Equal(19, topology.Links.Length);
+        var transit = Assert.Single(topology.Resources, entry => entry.Resource.Name == "shared-transit-vnet");
+        var original = Assert.Single(snapshot.Resources, resource => resource.Name == "shared-transit-vnet");
+        Assert.Equal(original.Id, transit.Resource.Id);
+        var transitGroup = Assert.Single(topology.Groups, group => group.Key == transit.Resource.Group);
+        Assert.Equal("22222222-2222-4222-8222-222222222222", transitGroup.Scope);
+        Assert.Equal(DocumentTopology.Ungrouped.Key, Assert.Single(topology.Resources, entry => entry.Resource.Name == "Parcel Notify").Resource.Group);
+        Assert.All(topology.Resources, entry => AssertEvidence(entry.Evidence.File, entry.Evidence.Quote));
+        Assert.All(topology.Groups.Where(group => group.Evidence is not null), group => AssertEvidence(group.Evidence!.File, group.Evidence.Quote));
+        Assert.All(topology.Links, link =>
+        {
+            Assert.Equal(EvidenceSource.Documentation, link.Source);
+            AssertEvidence(link.Document!, link.Evidence);
+        });
+
+        var resources = snapshot.Resources.Concat(topology.Resources.Select(entry => entry.Resource))
+            .DistinctBy(resource => resource.Id, StringComparer.OrdinalIgnoreCase).ToLookup(resource => resource.Name, resource => resource.Id);
+        AssertFlow("order-routing-api", "order-intake", "Validated orders");
+        AssertFlow("warehouse-dispatch", "Warehouse Bridge", "Fulfillment commands");
+        AssertFlow("Warehouse Bridge", "stock-adjustments", "Inventory deltas");
+        AssertFlow("Telemetry Relay", "equipment-telemetry", "Normalized equipment readings");
+        AssertFlow("Manifest Spooler", "dispatch-evidence", "Signed daily manifests");
+        AssertFlow("Recovery Vault", "fulfillment-worker", "Verified restore manifest");
+
+        void AssertFlow(string from, string to, string channel)
+        {
+            var link = Assert.Single(topology.Links, entry => entry.Channel == channel);
+            Assert.Equal((resources[from].Single(), resources[to].Single(), ConnectionKind.DataFlow), (link.From, link.To, link.Kind));
+        }
+
+        void AssertEvidence(string file, string quote) =>
+            Assert.Contains(quote, Assert.Single(docs, doc => doc.Name == file).Text, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task Reuses_saved_extraction_for_an_identical_request_and_refetches_after_edits_or_corruption()
+    {
+        using var directory = new TemporaryDirectory();
+        using var replay = new DocumentAnalysisReplay();
+        using var client = new HttpClient(replay, disposeHandler: false);
+        var config = new ConfigurationBuilder().Build();
+        var snapshot = await new AzureCliReplay().CaptureAsync(CancellationToken.None);
+        var document = new ArchitectureDocument("order-pipeline.md", await File.ReadAllTextAsync(
+            Path.Combine(FixtureFiles.Root, "Documentation", "order-pipeline.md")));
+        var first = await AnalyseAsync(document);
+        var cacheFile = Assert.Single(Directory.EnumerateFiles(directory.Path, "*.json"));
+        var cached = await AnalyseAsync(document);
+
+        Assert.Equal(6, first.Links.Length);
+        Assert.Equal(first.Links, cached.Links);
+        Assert.Single(replay.Requests);
+
+        await File.WriteAllTextAsync(cacheFile, "{damaged");
+        Assert.Equal(first.Links, (await AnalyseAsync(document)).Links);
+        Assert.Equal(2, replay.Requests.Count);
+
+        var changed = document with { Text = document.Text.Replace("order-routing-api publishes validated orders to order-intake.",
+            "Orders enter the queue after validation.", StringComparison.Ordinal) };
+        var refreshed = await AnalyseAsync(changed);
+        Assert.Equal(3, replay.Requests.Count);
+        Assert.Equal(5, refreshed.Links.Length);
+        Assert.DoesNotContain(refreshed.Links, link => link.Channel == "Validated orders");
+
+        Task<DocumentTopology> AnalyseAsync(ArchitectureDocument source) => replay.CreateExtractor(client, config)
+            .AnalyseAsync(source, snapshot.Resources, snapshot.SubscriptionId, new AnalysisCache(directory.Path), CancellationToken.None);
+    }
+
+    [Fact]
+    public void Ignores_invented_evidence_unresolved_endpoints_and_self_links()
+    {
+        const string evidence = "Bridge Server sends stock records to Orders API.";
+        const string source = "The Bridge Server belongs to Warsaw Systems. " + evidence;
+        var response = JsonSerializer.SerializeToElement(new
+        {
+            groups = new[]
+            {
+                new { key = "g1", name = "Warsaw Systems", scope = "on-premises", evidence = "The Bridge Server belongs to Warsaw Systems." },
+                new { key = "g2", name = "Invented group", scope = "", evidence = "Invented group is here." }
+            },
+            resources = new[]
+            {
+                new { key = "x1", name = "Bridge Server", type = "Agent", group = "g1", evidence = "The Bridge Server belongs to Warsaw Systems." },
+                new { key = "x2", name = "Fabricated", type = "Agent", group = "g2", evidence }
+            },
+            links = new[]
+            {
+                new { from = "x1", to = "r1", kind = "dataFlow", channel = "Stock records", evidence },
+                new { from = "x1", to = "r9", kind = "dataFlow", channel = "Unknown endpoint", evidence },
+                new { from = "x1", to = "r1", kind = "dataFlow", channel = "Invented quote", evidence = "The Bridge deletes the order." },
+                new { from = "x1", to = "x1", kind = "dependency", channel = "Self link", evidence },
+                new { from = "x1", to = "x2", kind = "dependency", channel = "Invented resource", evidence }
+            }
+        });
+
+        var result = OpenAiTopologyExtractor.ReadTopology(response, "hybrid.md", source,
+            new Dictionary<string, string> { ["r1"] = "orders-api" }, new Dictionary<string, TopologyResource>(), null);
+
+        Assert.Empty(Assert.Single(result.Groups.Distinct()).Scope);
+        var bridge = Assert.Single(result.Resources);
+        Assert.Equal("Bridge Server", bridge.Resource.Name);
+        Assert.Equal(new Connection(bridge.Resource.Id, "orders-api", ConnectionKind.DataFlow, "Stock records",
+            EvidenceSource.Documentation, evidence, "hybrid.md"), Assert.Single(result.Links));
+    }
+}
