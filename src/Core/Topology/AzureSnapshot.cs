@@ -206,6 +206,19 @@ public static class ArmId
         return true;
     }
 
+    // Names a resource with the resources it belongs to, such as stcontoso/default for a blob service or
+    // order-sql/diagnostics for an extension resource on a SQL server. Returns the ID itself when it isn't a resource ID.
+    public static string QualifiedName(string id)
+    {
+        if (!TryParse(id, out var resource))
+            return id;
+        var names = new List<string> { resource.Name };
+        while (resource.ParentId is { } parent && TryParse(parent, out resource))
+            names.Add(resource.Name);
+        names.Reverse();
+        return string.Join('/', names);
+    }
+
     private static bool IsProvider(string[] parts, int index) => index <= parts.Length - 4 &&
         parts[index].Equals("providers", StringComparison.OrdinalIgnoreCase) && parts[index + 1].Contains('.');
 }
