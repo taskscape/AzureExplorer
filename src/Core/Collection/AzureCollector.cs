@@ -582,15 +582,7 @@ public sealed class AzureCollector(ReadAzureCli read, int parallelism, Collector
 
     // Names a child resource with its parents, such as stcontoso/default for a blob service. Many children share a name
     // like "default", and notices are de-duplicated, so the bare name would merge notices about different parents.
-    private static string QualifiedName(TopologyResource resource)
-    {
-        var start = resource.Id.LastIndexOf("/providers/", StringComparison.OrdinalIgnoreCase);
-        if (start < 0)
-            return resource.Name;
-        // After the namespace the ID alternates type and name segments.
-        var segments = resource.Id[(start + "/providers/".Length)..].Split('/');
-        return string.Join('/', segments.Where((_, index) => index >= 2 && index % 2 == 0));
-    }
+    private static string QualifiedName(TopologyResource resource) => ArmId.QualifiedName(resource.Id);
 
     private async Task ReadChildrenAsync(TopologyResource parent, string collection, string version,
         ConcurrentDictionary<string, JsonElement> details, CancellationToken cancellationToken)
