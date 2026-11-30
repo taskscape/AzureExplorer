@@ -330,30 +330,43 @@ internal sealed class TopologyRefreshService : BackgroundService
         Notify();
 
         var results = new DocumentTopology[data.Documents.Length];
+        var failures = new string?[data.Documents.Length];
         string? errorNotice = null;
         try
         {
             // Documents are analysed a few at a time. Unchanged documents are answered from the saved cache,
             // including after a restart, and results are merged in document order whatever order they finish in.
+            // A document that fails doesn't stop the others: their results are kept and the failure is reported.
             await Parallel.ForEachAsync(Enumerable.Range(0, data.Documents.Length),
                 new ParallelOptions { MaxDegreeOfParallelism = analysisParallelism, CancellationToken = cancellationToken },
-                async (index, token) => results[index] = await analyser.AnalyseAsync(data.Documents[index], data.Resources,
-                    data.SubscriptionIds, cache, token));
+                async (index, token) =>
+                {
+                    var document = data.Documents[index];
+                    try
+                    {
+                        results[index] = await analyser.AnalyseAsync(document, data.Resources, data.SubscriptionIds, cache, token);
+                    }
+                    catch (Exception error) when (!token.IsCancellationRequested && error is OperationCanceledException or
+                        HttpRequestException or InvalidOperationException or JsonException or KeyNotFoundException)
+                    {
+                        failures[index] = error switch
+                        {
+                            InvalidOperationException when error.Message.StartsWith("OpenAI ", StringComparison.Ordinal) => error.Message,
+                            InvalidOperationException when !analyser.Configured => analyser.ConfigurationHint,
+                            OperationCanceledException => $"OpenAI didn't answer in time for {document.Name}.",
+                            _ => $"OpenAI analysis of {document.Name} failed. Check API connectivity and model configuration."
+                        };
+                        logger.LogWarning(error, "Documentation analysis of {Document} failed: {Notice}", document.Name, failures[index]);
+                    }
+                });
+            var failed = failures.OfType<string>().ToArray();
+            if (failed.Length > 0)
+                errorNotice = failed.Length == 1 ? failed[0]
+                    : $"Analysis failed for {failed.Length} of {failures.Length} documents. {failed[0]} The server log lists every failure.";
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
             errorNotice = "Analysis cancelled.";
-        }
-        catch (OperationCanceledException error)
-        {
-            errorNotice = "The OpenAI request timed out.";
-            logger.LogWarning(error, "An OpenAI request did not answer in time.");
-        }
-        catch (Exception error) when (error is HttpRequestException or InvalidOperationException or JsonException or KeyNotFoundException)
-        {
-            errorNotice = error is InvalidOperationException && error.Message.StartsWith("OpenAI ", StringComparison.Ordinal)
-                ? error.Message : "OpenAI analysis failed. Check API connectivity and model configuration.";
-            logger.LogWarning(error, "Documentation analysis failed: {Notice}", errorNotice);
         }
         catch (Exception error)
         {

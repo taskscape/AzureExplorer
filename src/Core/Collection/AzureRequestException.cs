@@ -43,7 +43,7 @@ public sealed partial class AzureRequestException(
     private string Code => ErrorCode is { } code ? $" ({code})" : "";
     private string Tries => Attempts > 1 ? $" after {Attempts} attempts" : "";
 
-    public static bool IsTransientStatus(int status) => status is 408 or 429 or 500 or 502 or 503 or 504;
+    public static bool IsTransientStatus(int status) => RetryTiming.IsTransient(status);
 
     // Reads error.code from an Azure error response, such as {"error":{"code":"AuthorizationFailed","message":"..."}}.
     public static string? ReadErrorCode(string? body)
