@@ -88,6 +88,53 @@ public sealed class SnapshotHistoryTests
     }
 
     [Fact]
+    public async Task Ignores_case_differences_that_azure_returns_between_captures_in_the_topology_fingerprint()
+    {
+        // Resource Graph returned microsoft.insights/components for a resource captured a minute earlier as
+        // Microsoft.Insights/components, and a tag name as environment instead of Environment.
+        using var directory = new TemporaryDirectory();
+        var path = Path.Combine(directory.Path, "snapshot.json");
+        var first = await new AzureCliReplay().CaptureAsync(CancellationToken.None);
+        var app = Assert.Single(first.Resources, resource => resource.Name == "order-routing-api");
+        var upper = app.Id.ToUpperInvariant();
+        var recased = first with
+        {
+            CapturedAt = first.CapturedAt.AddMinutes(1),
+            Groups = first.Groups.Select(group => group with { Name = group.Name.ToUpperInvariant() }).ToArray(),
+            Resources = first.Resources.Select(resource => resource.Id == app.Id
+                ? resource with
+                {
+                    Id = upper, Type = resource.Type.ToLowerInvariant(), Location = resource.Location.ToUpperInvariant(),
+                    Tags = new TagSet([new("ENVIRONMENT", "production"), new("Application", "commerce")])
+                }
+                : resource).Reverse().ToArray(),
+            Connections = first.Connections.Select(link => link with
+            {
+                From = link.From == app.Id ? upper : link.From, To = link.To == app.Id ? upper : link.To
+            }).Reverse().ToArray()
+        };
+        var tagged = first with
+        {
+            Resources = first.Resources.Select(resource => resource.Id == app.Id
+                ? resource with { Tags = new TagSet([new("environment", "production"), new("application", "commerce")]) }
+                : resource).ToArray()
+        };
+        var retagged = tagged with
+        {
+            Resources = tagged.Resources.Select(resource => resource.Id == app.Id
+                ? resource with { Tags = new TagSet([new("environment", "Production"), new("application", "commerce")]) }
+                : resource).ToArray()
+        };
+
+        Assert.Equal(SnapshotHistory.Fingerprint(tagged), SnapshotHistory.Fingerprint(recased));
+        Assert.Empty(SnapshotDiff.Compare(tagged, recased).Changed);
+        Assert.True(await SnapshotHistory.ArchiveAsync(path, tagged, 10, CancellationToken.None));
+        Assert.False(await SnapshotHistory.ArchiveAsync(path, recased, 10, CancellationToken.None));
+        // A tag value is case-sensitive, so changing one is still a change.
+        Assert.NotEqual(SnapshotHistory.Fingerprint(tagged), SnapshotHistory.Fingerprint(retagged));
+    }
+
+    [Fact]
     public async Task Archives_each_changed_topology_once_and_keeps_only_the_newest_captures()
     {
         using var directory = new TemporaryDirectory();
