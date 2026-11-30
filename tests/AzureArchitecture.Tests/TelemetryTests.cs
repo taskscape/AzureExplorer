@@ -31,15 +31,20 @@ public sealed class TelemetryTests
         var observed = snapshot.Connections.Where(link => link.Source == EvidenceSource.Telemetry)
             .Select(link => (Name(snapshot, link.From), Name(snapshot, link.To), link.Kind, link.Channel, link.Calls)).ToArray();
         Assert.Equal([
+            ("appi-order-routing", "fulfillment-db", ConnectionKind.Dependency, "SQL calls", new CallStats(300, 0)),
             ("fulfillment-worker", "fulfillment-db", ConnectionKind.Dependency, "SQL calls", new CallStats(96500, 3)),
             ("fulfillment-worker", "stnorthstarevidence", ConnectionKind.Dependency, "Azure blob calls", new CallStats(1840, 0)),
             ("order-routing-api", "order-intake", ConnectionKind.Dependency, "Azure Service Bus calls", new CallStats(48210, 12))
         ], observed.OrderBy(link => link.Item1, StringComparer.Ordinal).ThenBy(link => link.Item2, StringComparer.Ordinal));
         Assert.All(snapshot.Connections.Where(link => link.Source == EvidenceSource.Telemetry),
-            link => Assert.Equal("Application Insights appi-order-routing", link.Evidence));
+            link => Assert.Equal(Name(snapshot, link.From) == "appi-order-routing"
+                ? "Application Insights appi-order-routing, from an app not matched to a captured Azure resource"
+                : "Application Insights appi-order-routing", link.Evidence));
 
-        // The partner API and the unknown caller are counted, a call to itself is ignored, and neither host is kept.
-        Assert.Equal(5500, snapshot.Telemetry!.UnmatchedCalls);
+        // The nightly export runs outside Azure, so its calls to a captured database are drawn from the Application
+        // Insights resource it reports to, without its role name. The partner API is only counted, a call to itself
+        // is ignored, and no host is kept.
+        Assert.Equal(5200, snapshot.Telemetry!.UnmatchedCalls);
         Assert.InRange(snapshot.Telemetry.To - snapshot.Telemetry.From, TimeSpan.FromDays(7) - TimeSpan.FromMinutes(1), TimeSpan.FromDays(7));
         var text = JsonSerializer.Serialize(snapshot, AzureSnapshot.Json);
         Assert.DoesNotContain("partner-carrier", text);
@@ -146,7 +151,12 @@ public sealed class TelemetryTests
         Assert.Contains(trace.Trace!.Reached, step => step.Node.Key == worker.Id && step.Distance == 1);
         Assert.True(index.Dependents(sql.Id) > without.Dependents(sql.Id));
         var flows = new ExplorerModel(index, new ExplorerOptions { View = ExplorerView.ResourceMap, FlowOnly = true });
-        var observed = Assert.Single(flows.Layout.Arrows, arrow => arrow.Edge.Style == "observed" && arrow.Edge.To == sql.Id);
+        var observed = Assert.Single(flows.Layout.Arrows, arrow => arrow.Edge.Style == "observed" && arrow.Edge.To == sql.Id &&
+            arrow.Edge.From == worker.Id);
+        // An app outside Azure that writes to the database is affected too, through its Application Insights resource.
+        var reporter = snapshot.Resources.Single(resource => resource.Name == "appi-order-routing");
+        Assert.Contains(trace.Trace.Reached, step => step.Node.Key == reporter.Id && step.Distance == 1);
+        Assert.Contains(flows.Layout.Arrows, arrow => arrow.Edge.Style == "observed" && arrow.Edge.From == reporter.Id && arrow.Edge.To == sql.Id);
         Assert.Contains(observed.Labels, label => label.StartsWith("SQL calls · ", StringComparison.Ordinal));
         Assert.Equal("Observed calls", Labels.Kind(observed.Edge.Links[0]));
     }

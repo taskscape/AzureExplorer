@@ -82,7 +82,8 @@ try
         }
         catch (Exception error) when (error is IOException or UnauthorizedAccessException or JsonException or InvalidOperationException)
         {
-            Console.Error.WriteLine($"Snapshot failed. Check Azure CLI sign-in, permissions and the output path. ({error.Message})");
+            Console.Error.WriteLine(error is AzureSignInException ? $"Snapshot failed. {error.Message}"
+                : $"Snapshot failed. Check Azure CLI sign-in, permissions and the output path. ({error.Message})");
             if (interval == 0)
                 return 1;
         }

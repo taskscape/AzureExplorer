@@ -297,8 +297,9 @@ internal sealed class OpenAiTopologyExtractor(HttpClient client, IConfiguration 
         }
         catch (InvalidOperationException error)
         {
-            throw new InvalidOperationException(
-                "OpenAI authentication through Azure CLI failed. Run az login and check access to the Azure OpenAI resource.", error);
+            throw new InvalidOperationException(error is AzureArchitecture.Collector.AzureSignInException
+                ? "OpenAI authentication through Azure CLI failed. " + error.Message
+                : "OpenAI authentication through Azure CLI failed. Run az login and check access to the Azure OpenAI resource.", error);
         }
 
         var token = String(result, "accessToken");

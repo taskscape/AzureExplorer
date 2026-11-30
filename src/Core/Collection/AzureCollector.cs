@@ -110,6 +110,10 @@ public sealed class AzureCollector(ReadAzureCli read, int parallelism, Collector
     }
 
     private readonly CollectorOptions settings = options ?? new CollectorOptions();
+    private readonly SignInGuard guard = new(read);
+    // Log queries are read without the sign-in guard, so a workspace that refuses its token only adds a notice.
+    private readonly ReadAzureCli logs = read;
+    private ReadAzureCli read => guard.ReadAsync;
 
     // Only the names of changed properties are kept, never their values.
     public static string ChangeQuery(int days) =>
@@ -119,7 +123,16 @@ public sealed class AzureCollector(ReadAzureCli read, int parallelism, Collector
         "changedByType = tostring(properties.changeAttributes.changedByType), clientType = tostring(properties.changeAttributes.clientType), " +
         $"operation = tostring(properties.changeAttributes.operation), changes = properties.changes | order by changedAt desc, id asc | limit {MaximumChangeRecords}";
 
+    // A sign-in failure fails the whole capture, even where a single read would only add a notice: a tenant that
+    // couldn't be read would otherwise look as if its resources had been removed.
     public async Task<AzureSnapshot> CollectAsync(CancellationToken cancellationToken)
+    {
+        guard.Reset();
+        var snapshot = await CaptureAsync(cancellationToken);
+        return guard.Failure is { } failure ? throw failure : snapshot;
+    }
+
+    private async Task<AzureSnapshot> CaptureAsync(CancellationToken cancellationToken)
     {
         var accounts = await read(cancellationToken, "account", "list");
         var subscriptions = string.IsNullOrWhiteSpace(settings.ManagementGroup)
@@ -311,7 +324,7 @@ public sealed class AzureCollector(ReadAzureCli read, int parallelism, Collector
             var path = string.Join('/', workspace.Key.Split('/').Select(Uri.EscapeDataString));
             try
             {
-                var response = await read(token, "rest", "--method", "post", "--url", $"{endpoint}/v1{path}/query",
+                var response = await logs(token, "rest", "--method", "post", "--url", $"{endpoint}/v1{path}/query",
                     "--resource", endpoint, "--body", body, "--subscription", workspace.Value);
                 foreach (var row in ObservedCalls.ReadRows(response).ToArray())
                     rows.Add(row);
@@ -320,7 +333,7 @@ public sealed class AzureCollector(ReadAzureCli read, int parallelism, Collector
             catch (Exception error) when (error is InvalidOperationException or JsonException or KeyNotFoundException)
             {
                 notices.Add($"Application Insights calls unavailable from {byId.GetValueOrDefault(workspace.Key)?.Name ?? workspace.Key.Split('/')[^1]}. " +
-                    "Reading the workspace's logs requires Reader or Log Analytics Reader.");
+                    (error is AzureSignInException ? error.Message : "Reading the workspace's logs requires Reader or Log Analytics Reader."));
             }
         });
 
@@ -924,4 +937,30 @@ public sealed class AzureCollector(ReadAzureCli read, int parallelism, Collector
 
     private static JsonElement Value(JsonElement item, string property) =>
         item.ValueKind == JsonValueKind.Object && item.TryGetProperty(property, out var value) ? value : default;
+
+    // Remembers the first sign-in failure of a capture and refuses later reads at once, instead of asking Azure CLI
+    // for a token it can't get again for every resource.
+    private sealed class SignInGuard(ReadAzureCli inner)
+    {
+        private AzureSignInException? failure;
+
+        public AzureSignInException? Failure => Volatile.Read(ref failure);
+
+        public void Reset() => Interlocked.Exchange(ref failure, null);
+
+        public async Task<JsonElement> ReadAsync(CancellationToken cancellationToken, params string[] arguments)
+        {
+            if (Failure is { } earlier)
+                throw earlier;
+            try
+            {
+                return await inner(cancellationToken, arguments);
+            }
+            catch (AzureSignInException error)
+            {
+                Interlocked.CompareExchange(ref failure, error, null);
+                throw;
+            }
+        }
+    }
 }

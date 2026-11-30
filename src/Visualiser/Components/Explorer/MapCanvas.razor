@@ -75,9 +75,9 @@
         <span><i class="legend-line dependency"></i>Azure dependency</span>
         <span><i class="legend-line flow"></i>Azure data path</span>
         <span><i class="legend-line access"></i>Identity access</span>
-        @if (Index.Snapshot?.Telemetry is not null)
+        @if (Index.Snapshot?.Telemetry is { } telemetry)
         {
-            <span><i class="legend-line observed"></i>Observed calls</span>
+            <span title="@(telemetry.UnmatchedCalls > 0 ? $"{telemetry.UnmatchedCalls.ToString("N0", System.Globalization.CultureInfo.CurrentCulture)} more calls couldn't be matched to captured resources and aren't drawn." : null)"><i class="legend-line observed"></i>Observed calls</span>
         }
         @if (Model.Options.ShowReferences)
         {

@@ -11,6 +11,10 @@ public sealed record DependencyRow(string Component, string Role, string Type, s
 // cloud role name, which App Service, Functions and Container Apps set to the resource name, and a target by the
 // Azure host name it was called on. Targets that aren't captured resources are only counted: they can be any host
 // or IP address, so they are never kept.
+//
+// An app that isn't a captured Azure resource, such as one hosted elsewhere or in another subscription, is drawn as
+// the Application Insights resource it reports to. Its role name isn't kept, because outside Azure it can default to
+// a machine name. Only the number of such apps is.
 public static class ObservedCalls
 {
     public const int MaximumDays = 30;
@@ -126,6 +130,8 @@ public static class ObservedCalls
         var targets = resources.Where(resource => Hosts.Any(host => host.Types.Contains(resource.Type, Ids)))
             .ToLookup(resource => resource.Name, Ids);
         var totals = new Dictionary<(string From, string To, string Channel), (long Calls, long Failed, SortedSet<string> Components)>();
+        // The role names behind each link drawn from an Application Insights resource, counted and then dropped.
+        var outside = new Dictionary<(string From, string To, string Channel), HashSet<string>>();
         long unmatched = 0;
 
         foreach (var row in rows)
@@ -134,21 +140,27 @@ public static class ObservedCalls
             var caller = Pick(callers[row.Role], row.Component) ??
                 (row.Role.Contains('.') ? Pick(callers[row.Role[..row.Role.IndexOf('.')]], row.Component) : null);
             var target = FindTarget(row.Target);
-            if (caller is null || target is null)
+            var reporter = caller is null && target is not null && byId.GetValueOrDefault(row.Component) is { External: false } component &&
+                Ids.Equals(component.Type, "Microsoft.Insights/components") ? component : null;
+            if (caller is null && reporter is null || target is null)
             {
                 unmatched += row.Calls;
                 continue;
             }
-            if (Ids.Equals(caller.Id, target.Id) || target.Id.StartsWith(caller.Id + "/", StringComparison.OrdinalIgnoreCase))
+            var from = (caller ?? reporter)!;
+            if (Ids.Equals(from.Id, target.Id) || target.Id.StartsWith(from.Id + "/", StringComparison.OrdinalIgnoreCase))
                 continue;
-            var key = (caller.Id, target.Id, (row.Type.Length > 0 ? row.Type : "Dependency") + " calls");
+            var key = (from.Id, target.Id, (row.Type.Length > 0 ? row.Type : "Dependency") + " calls");
             var (calls, failed, components) = totals.GetValueOrDefault(key, (0, 0, new SortedSet<string>(Ids)));
             components.Add(byId.GetValueOrDefault(row.Component)?.Name ?? row.Component.Split('/')[^1]);
             totals[key] = (calls + row.Calls, failed + Math.Min(row.Failed, row.Calls), components);
+            if (reporter is not null)
+                (outside.TryGetValue(key, out var roles) ? roles : outside[key] = new HashSet<string>(Ids)).Add(row.Role);
         }
 
         var links = totals.Select(entry => new Connection(entry.Key.From, entry.Key.To, ConnectionKind.Dependency, entry.Key.Channel,
-                EvidenceSource.Telemetry, "Application Insights " + string.Join(", ", entry.Value.Components), null,
+                EvidenceSource.Telemetry, "Application Insights " + string.Join(", ", entry.Value.Components) +
+                (outside.TryGetValue(entry.Key, out var roles) ? OutsideApps(roles.Count) : ""), null,
                 new CallStats(entry.Value.Calls, entry.Value.Failed)))
             .OrderBy(link => link.From, Ids).ThenBy(link => link.To, Ids).ThenBy(link => link.Channel, StringComparer.Ordinal).ToArray();
         return (links, unmatched);
@@ -177,6 +189,10 @@ public static class ObservedCalls
             return null;
         }
     }
+
+    public static string OutsideApps(int count) => count == 1
+        ? ", from an app not matched to a captured Azure resource"
+        : $", from {count} apps not matched to captured Azure resources";
 
     // A single candidate, or the only one in the reporting component's subscription. Captured resources win over references.
     private static TopologyResource? Pick(IEnumerable<TopologyResource> candidates, string? component)
