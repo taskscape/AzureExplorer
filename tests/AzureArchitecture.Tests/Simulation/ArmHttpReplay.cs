@@ -19,6 +19,11 @@ internal sealed class ArmHttpReplay(AzureCliReplay replay) : HttpMessageHandler
     // Status codes returned, in order, before the first real answer, to exercise retries.
     public ConcurrentQueue<HttpStatusCode> Failures { get; } = new();
     public TimeSpan? RetryAfter { get; init; }
+    // The body and extra headers of each simulated failure.
+    public string? FailureBody { get; init; }
+    public Dictionary<string, string> FailureHeaders { get; init; } = [];
+    // When each Resource Manager request arrived, and the correlation ID it carried.
+    public ConcurrentQueue<(DateTimeOffset At, string Request, string? Correlation)> Timeline { get; } = new();
 
     public AzureRestTransport CreateTransport() => new(this, ReadCliAsync) { MaxRetryDelay = TimeSpan.FromMilliseconds(20) };
 
@@ -89,8 +94,19 @@ internal sealed class ArmHttpReplay(AzureCliReplay replay) : HttpMessageHandler
         if (uri.GetLeftPart(UriPartial.Authority) + "/" != Manager ||
             request.Headers.Authorization is not { Scheme: "Bearer", Parameter: "arm-fixture-token" })
             throw new InvalidOperationException("Unexpected Azure Resource Manager request.");
+        Timeline.Enqueue((DateTimeOffset.UtcNow, $"{request.Method} {uri.AbsolutePath}",
+            request.Headers.TryGetValues("x-ms-correlation-request-id", out var ids) ? ids.Single() : null));
         if (Failures.TryDequeue(out var failure))
-            return new HttpResponseMessage(failure) { Headers = { RetryAfter = RetryAfter is { } delay ? new(delay) : null } };
+        {
+            var failed = new HttpResponseMessage(failure)
+            {
+                Headers = { RetryAfter = RetryAfter is { } delay ? new(delay) : null },
+                Content = new StringContent(FailureBody ?? "", Encoding.UTF8, "application/json")
+            };
+            foreach (var (name, value) in FailureHeaders)
+                failed.Headers.TryAddWithoutValidation(name, value);
+            return failed;
+        }
 
         var path = Uri.UnescapeDataString(uri.AbsolutePath);
         var query = System.Web.HttpUtility.ParseQueryString(uri.Query);

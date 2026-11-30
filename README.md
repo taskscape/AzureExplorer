@@ -48,6 +48,9 @@ dotnet run --project src/Collector -- --output data/snapshot.json --watch 60
 | `--parallelism <1–16>` | `6` | Concurrent Azure requests |
 | `--transport <http\|cli>` | `http` | `http` calls Azure Resource Manager directly with a token from Azure CLI. `cli` starts Azure CLI for every request. |
 | `--watch <seconds>` | single capture | Repeat the capture after this pause, at least 15 seconds |
+| `--timeout <1–240>` | `30` | Minutes a capture may take, retries included, before it stops without saving |
+| `--log-level <level>` | `warning` | `trace`, `debug`, `information`, `warning`, `error` or `none`. See [Logs and exit codes](#logs-and-exit-codes). |
+| `--log-format <text\|json>` | `text` | `json` writes one JSON object per log line, for CI and log collectors |
 
 Run the visualiser in another terminal. Open [Azure Topology](http://localhost:5164/).
 
@@ -63,7 +66,23 @@ You can also capture from the browser. **Refresh Azure** runs the same collectio
 
 The collector reads the inventory and the resource groups with paged [Azure Resource Graph](https://learn.microsoft.com/en-us/azure/governance/resource-graph/overview) queries. A large inventory takes a few requests instead of one request per resource. Resources returned without provider properties are read individually. If Resource Graph cannot be read, the collector lists the groups and every resource per subscription, reads each resource, and adds a capture notice. Resource Graph can lag a few minutes behind recent changes.
 
-By default the collector sends its requests to Azure Resource Manager over HTTPS. Azure CLI runs only to list your accounts, read the configured cloud's endpoints and get an access token for each tenant, and the token is reused until shortly before it expires. Throttled or briefly unavailable requests are retried, honouring `Retry-After`. Requests are only sent to the cloud's Resource Manager host, so a continuation link can't send the token anywhere else. The one exception is Application Insights calls, which are read from the cloud's Log Analytics host, as Azure CLI reports it, with a separate token that is only ever sent there. `--transport cli` restores the earlier behaviour of one Azure CLI process per request. If Azure CLI's sign-in has expired or was revoked, the capture stops, keeps the last good snapshot and prints the `az login` command that renews it, rather than saving a capture with a tenant's resources missing. A Log Analytics workspace that refuses its token only adds a notice.
+By default the collector sends its requests to Azure Resource Manager over HTTPS. Azure CLI runs only to list your accounts, read the configured cloud's endpoints and get an access token for each tenant, and the token is reused until shortly before it expires. Throttled, timed-out and briefly unavailable requests (HTTP 408, 429, 500, 502, 503, 504 and dropped connections) are retried up to four times, with exponential backoff and jitter, never sooner than Azure asks in `Retry-After`, or for Resource Graph in `x-ms-user-quota-resets-after`. Throttling pauses every request to the same service until the wait is over, so parallel reads don't each run into the limit. If Azure asks for a wait longer than two minutes, the request fails instead of stalling the capture. While Resource Graph is throttled or failing, the collector doesn't fall back to reading every resource on its own, which would add load during an outage: the capture fails, keeps the last good snapshot, and can be tried again later. Requests are only sent to the cloud's Resource Manager host, so a continuation link can't send the token anywhere else. The one exception is Application Insights calls, which are read from the cloud's Log Analytics host, as Azure CLI reports it, with a separate token that is only ever sent there. `--transport cli` restores the earlier behaviour of one Azure CLI process per request. If Azure CLI's sign-in has expired or was revoked, the capture stops, keeps the last good snapshot and prints the `az login` command that renews it, rather than saving a capture with a tenant's resources missing. A Log Analytics workspace that refuses its token only adds a notice.
+
+Each capture notice about something that couldn't be read says what Azure answered, such as `Azure Resource Manager answered HTTP 403 (AuthorizationFailed).` or `Azure Resource Graph throttled the request (RateLimiting) after 4 attempts.` Only Azure's status and error code are kept, never its error message, which can name the signed-in account.
+
+### Logs and exit codes
+
+The collector writes its log to standard error, so standard output keeps only the one-line result of each capture. At the default `warning` level it logs retries and failures. `information` adds the start and end of each capture, with how many requests, retries and throttled requests it took, and the cause of every notice. `debug` adds every request with its status and duration. Each capture sends one ID as `x-ms-correlation-request-id` on all of its Resource Manager requests and writes it on its log lines, so Azure support can find the capture's requests. Log lines carry Azure's request ID (`x-ms-request-id`) and error code, but never tokens, request or response bodies, Azure's error messages, Azure CLI output or IP addresses.
+
+| Exit code | Meaning |
+| --- | --- |
+| `0` | The snapshot was saved |
+| `1` | The capture or the save failed |
+| `2` | Invalid arguments |
+| `3` | Azure CLI needs a new sign-in. The message gives the `az login` command. |
+| `4` | Azure was throttling, unreachable or too slow. Try again later. |
+
+The visualiser logs the same events through ASP.NET Core logging, configured with `Logging__LogLevel__AzureArchitecture=Information` for example. It also logs snapshots and documentation it couldn't read, once per distinct failure, and failed analyses. An unexpected error while refreshing is logged and retried on the next refresh, instead of stopping the app.
 
 With `--management-group`, Resource Graph lists the enabled subscriptions below the group and the inventory is read at management group scope. The identity needs Reader on the management group.
 
@@ -242,6 +261,7 @@ Settings can be overridden with environment variables or standard ASP.NET Core c
 | `Architecture__ChangeDays` | `0` | Days of Azure change history kept by **Refresh Azure**, up to 14. `0` skips it. |
 | `Architecture__TelemetryDays` | `0` | Days of Application Insights calls read by **Refresh Azure**, up to 30. `0` skips them. |
 | `Architecture__Transport` | `http` | `cli` makes **Refresh Azure** start Azure CLI for every request |
+| `Architecture__CaptureTimeoutMinutes` | `30` | Minutes a **Refresh Azure** capture may take, from 1 to 240 |
 | `Architecture__RefreshSeconds` | `3` | Interval in seconds for checking the snapshot and documentation files for changes. Open pages update as soon as a change is read. |
 | `Architecture__AutoAnalyse` | `false` | Analyse changed input without a button click |
 | `OpenAI__Endpoint` | `https://api.openai.com/v1` | Responses API base address |

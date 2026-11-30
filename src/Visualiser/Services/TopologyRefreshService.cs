@@ -32,6 +32,11 @@ internal sealed class TopologyRefreshService : BackgroundService
     private readonly int historyLimit;
     private readonly int analysisParallelism;
     private readonly TimeSpan interval;
+    private readonly ILogger<TopologyRefreshService> logger;
+    // The last failure logged for each source that is read on every poll, so a lasting failure is logged once.
+    private string? snapshotFailure;
+    private string? documentsFailure;
+    private string? loopFailure;
     private readonly object sync = new();
     private readonly SemaphoreSlim readGate = new(1);
     private readonly AnalysisCache cache;
@@ -47,9 +52,10 @@ internal sealed class TopologyRefreshService : BackgroundService
     private MapState current = MapState.Empty;
 
     public TopologyRefreshService(IConfiguration configuration, IWebHostEnvironment environment,
-        OpenAiTopologyExtractor analyser, CaptureAzureSnapshot capture)
+        OpenAiTopologyExtractor analyser, CaptureAzureSnapshot capture, ILogger<TopologyRefreshService> logger)
     {
         this.analyser = analyser;
+        this.logger = logger;
         this.capture = capture;
         var repository = new DirectoryInfo(environment.ContentRootPath);
         while (repository is not null && !File.Exists(Path.Combine(repository.FullName, "AzureArchitecture.sln")))
@@ -62,7 +68,7 @@ internal sealed class TopologyRefreshService : BackgroundService
         var cachePath = configuration["Architecture:AnalysisCachePath"];
         cache = new AnalysisCache(string.IsNullOrWhiteSpace(cachePath)
             ? Path.Combine(Path.GetDirectoryName(SnapshotPath)!, "analysis-cache")
-            : Path.GetFullPath(cachePath, basePath));
+            : Path.GetFullPath(cachePath, basePath), logger);
         autoAnalyse = configuration.GetValue("Architecture:AutoAnalyse", false);
         historyLimit = Math.Clamp(configuration.GetValue("Architecture:HistoryLimit", 100), 0, 10_000);
         analysisParallelism = Math.Clamp(configuration.GetValue("OpenAI:Parallelism", 3), 1, 8);
@@ -84,9 +90,19 @@ internal sealed class TopologyRefreshService : BackgroundService
         Task analysis = Task.CompletedTask;
         do
         {
-            await RefreshAsync(stoppingToken);
-            if (autoAnalyse && analysis.IsCompleted)
-                analysis = AnalyseAsync(automatic: true, stoppingToken);
+            // An exception that left this loop would stop the background service, and with it the whole web host.
+            try
+            {
+                await RefreshAsync(stoppingToken);
+                if (autoAnalyse && analysis.IsCompleted)
+                    analysis = AnalyseAsync(automatic: true, stoppingToken);
+                loopFailure = null;
+            }
+            catch (Exception error) when (!stoppingToken.IsCancellationRequested)
+            {
+                if (IsNewFailure(ref loopFailure, error))
+                    logger.LogError(error, "Refreshing the snapshot and documentation failed. Trying again every {Interval}.", interval);
+            }
         } while (await timer.WaitForNextTickAsync(stoppingToken));
     }
 
@@ -111,6 +127,7 @@ internal sealed class TopologyRefreshService : BackgroundService
         }
         catch (Exception error) when (error is IOException or JsonException or InvalidDataException or UnauthorizedAccessException)
         {
+            logger.LogWarning(error, "The archived capture {Name} could not be read.", name);
             return null;
         }
     }
@@ -174,10 +191,13 @@ internal sealed class TopologyRefreshService : BackgroundService
                 await SnapshotHistory.ArchiveAsync(SnapshotPath, snapshot, historyLimit, cancellationToken);
                 history = SnapshotHistory.List(SnapshotPath);
             }
+            snapshotFailure = null;
         }
         catch (Exception error) when (error is IOException or JsonException or InvalidDataException or UnauthorizedAccessException)
         {
             snapshotNotice = "The snapshot could not be read. Check its schema and file permissions.";
+            if (IsNewFailure(ref snapshotFailure, error))
+                logger.LogWarning(error, "The snapshot at {Path} could not be read. It is read again on every refresh.", SnapshotPath);
         }
 
         // Reuse unchanged documents after a successful read, but try again after a transient failure.
@@ -194,9 +214,12 @@ internal sealed class TopologyRefreshService : BackgroundService
                 documentStamp = stamp;
                 retryDocuments = retryRequired;
             }
+            documentsFailure = null;
         }
         catch (Exception error) when (error is IOException or UnauthorizedAccessException)
         {
+            if (IsNewFailure(ref documentsFailure, error))
+                logger.LogWarning(error, "The documentation folder {Path} could not be read.", DocumentationPath);
             documentStamp = null;
             retryDocuments = true;
             documentCache = ([], "The documentation folder could not be read.", Hash(Array.Empty<ArchitectureDocument>()), DocumentTerms.Empty);
@@ -258,14 +281,29 @@ internal sealed class TopologyRefreshService : BackgroundService
             }
             catch (Exception error) when (error is IOException or UnauthorizedAccessException or JsonException or InvalidOperationException)
             {
-                notice = error is AzureSignInException ? "Azure refresh failed. " + error.Message
-                    : "Azure refresh failed. Check Azure CLI sign-in, subscription permissions and the snapshot path.";
+                notice = "Azure refresh failed. " + error switch
+                {
+                    AzureSignInException or AzureCaptureTimeoutException => error.Message,
+                    AzureRequestException { Transient: true } request => request.Explanation + " Try again later.",
+                    AzureRequestException request => request.Explanation + " Check subscription permissions.",
+                    _ => "Check Azure CLI sign-in, subscription permissions and the snapshot path."
+                };
+                // The collector has already logged a failed capture with its reason, so the stack trace is only for debugging.
+                logger.LogDebug(error, "Azure refresh failed.");
+                if (error is IOException or UnauthorizedAccessException or JsonException)
+                    logger.LogWarning(error, "The new snapshot could not be saved to {Path}.", SnapshotPath);
             }
             await RefreshAsync(cancellationToken);
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
             notice = "Azure refresh cancelled.";
+        }
+        catch (Exception error)
+        {
+            // Without this, the error would end the user's connection to the page.
+            notice = "Azure refresh failed unexpectedly. The server log has the details.";
+            logger.LogError(error, "Azure refresh failed unexpectedly.");
         }
         finally
         {
@@ -306,14 +344,21 @@ internal sealed class TopologyRefreshService : BackgroundService
         {
             errorNotice = "Analysis cancelled.";
         }
-        catch (OperationCanceledException)
+        catch (OperationCanceledException error)
         {
             errorNotice = "The OpenAI request timed out.";
+            logger.LogWarning(error, "An OpenAI request did not answer in time.");
         }
         catch (Exception error) when (error is HttpRequestException or InvalidOperationException or JsonException or KeyNotFoundException)
         {
             errorNotice = error is InvalidOperationException && error.Message.StartsWith("OpenAI ", StringComparison.Ordinal)
                 ? error.Message : "OpenAI analysis failed. Check API connectivity and model configuration.";
+            logger.LogWarning(error, "Documentation analysis failed: {Notice}", errorNotice);
+        }
+        catch (Exception error)
+        {
+            errorNotice = "OpenAI analysis failed unexpectedly. The server log has the details.";
+            logger.LogError(error, "Documentation analysis failed unexpectedly.");
         }
         finally
         {
@@ -329,6 +374,16 @@ internal sealed class TopologyRefreshService : BackgroundService
             }
             Notify();
         }
+    }
+
+    // Records a failure and says whether it differs from the one recorded before.
+    private static bool IsNewFailure(ref string? last, Exception error)
+    {
+        var key = error.GetType().FullName + ": " + error.Message;
+        if (key == last)
+            return false;
+        last = key;
+        return true;
     }
 
     private static string Hash<T>(T input) => Convert.ToHexString(SHA256.HashData(JsonSerializer.SerializeToUtf8Bytes(input)));

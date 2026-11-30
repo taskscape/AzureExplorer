@@ -1,7 +1,10 @@
 using System.Collections.Concurrent;
+using System.Diagnostics;
 using System.Runtime.CompilerServices;
 using System.Text.Json;
 using AzureArchitecture.Topology;
+using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Logging.Abstractions;
 
 namespace AzureArchitecture.Collector;
 
@@ -22,11 +25,16 @@ public sealed record CollectorOptions
     // Days of Application Insights dependency calls to read, up to 30. 0 skips them. The identity needs to read the
     // Log Analytics workspaces that the Application Insights resources send their telemetry to.
     public int TelemetryDays { get; init; }
+    // The longest a capture may take, retries and waits for throttling included. Zero or less means no limit.
+    public TimeSpan Timeout { get; init; } = TimeSpan.FromMinutes(30);
 }
 
-public sealed class AzureCollector(ReadAzureCli read, int parallelism, CollectorOptions? options = null)
+public sealed class AzureCollector(ReadAzureCli read, int parallelism, CollectorOptions? options = null, ILogger? logger = null)
 {
-    public AzureCollector(AzureCli cli, int parallelism, CollectorOptions? options = null) : this(cli.ReadAsync, parallelism, options) { }
+    public AzureCollector(AzureCli cli, int parallelism, CollectorOptions? options = null, ILogger? logger = null)
+        : this(cli.ReadAsync, parallelism, options, logger) { }
+
+    private readonly ILogger logger = logger ?? NullLogger.Instance;
 
     public const string ResourceGraphPath = "/providers/Microsoft.ResourceGraph/resources?api-version=2024-04-01";
     public const string ResourceGraphQuery =
@@ -125,12 +133,63 @@ public sealed class AzureCollector(ReadAzureCli read, int parallelism, Collector
 
     // A sign-in failure fails the whole capture, even where a single read would only add a notice: a tenant that
     // couldn't be read would otherwise look as if its resources had been removed.
+    // Each capture has its own correlation ID, sent to Azure and written on its log lines, and a time limit.
     public async Task<AzureSnapshot> CollectAsync(CancellationToken cancellationToken)
     {
         guard.Reset();
-        var snapshot = await CaptureAsync(cancellationToken);
-        return guard.Failure is { } failure ? throw failure : snapshot;
+        var capture = new AzureCapture();
+        using var flow = capture.Begin();
+        using var scope = logger.BeginScope(new Dictionary<string, object> { ["CaptureId"] = capture.CorrelationId });
+        var started = Stopwatch.GetTimestamp();
+        using var limit = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        if (settings.Timeout > TimeSpan.Zero)
+            limit.CancelAfter(settings.Timeout);
+        try
+        {
+            var snapshot = await CaptureAsync(limit.Token);
+            if (guard.Failure is { } failure)
+                throw failure;
+            AzureLog.CaptureCompleted(logger, capture.CorrelationId, Elapsed(), snapshot.Resources.Count(resource => !resource.External),
+                snapshot.Connections.Length, snapshot.Notices.Length, capture.Requests, capture.Retries, capture.Throttled, capture.Failed);
+            return snapshot;
+        }
+        catch (OperationCanceledException) when (limit.IsCancellationRequested && !cancellationToken.IsCancellationRequested)
+        {
+            var timeout = new AzureCaptureTimeoutException(settings.Timeout);
+            Failed(timeout);
+            throw timeout;
+        }
+        catch (Exception error) when (error is not OperationCanceledException)
+        {
+            Failed(error);
+            throw;
+        }
+
+        long Elapsed() => (long)Stopwatch.GetElapsedTime(started).TotalMilliseconds;
+        void Failed(Exception error) => AzureLog.CaptureFailed(logger, capture.CorrelationId, Elapsed(), error.Message, capture.Requests,
+            capture.Retries, capture.Throttled, capture.Failed);
     }
+
+    // Adds a notice for something the capture couldn't read, with Azure's reason when there is one, and logs it with
+    // the request's details.
+    private void Gap(ConcurrentBag<string> notices, string notice, Exception? error = null)
+    {
+        var request = error as AzureRequestException;
+        var text = request is null ? notice : notice + " " + request.Explanation;
+        notices.Add(text);
+        // A sign-in failure fails the whole capture, which is logged once with its reason.
+        if (error is AzureSignInException)
+            return;
+        if (request is not null)
+            AzureLog.CaptureGap(logger, text, request.Message, request.RequestId, request.CorrelationId, request.Transient);
+        else if (error is not null)
+            AzureLog.CaptureGapWithCause(logger, text, error.Message);
+        else
+            AzureLog.CaptureGapWithoutCause(logger, text);
+    }
+
+    // A hint about missing access is only given when the failure wasn't throttling, a timeout or an outage.
+    private static bool Transient(Exception error) => error is AzureRequestException { Transient: true };
 
     private async Task<AzureSnapshot> CaptureAsync(CancellationToken cancellationToken)
     {
@@ -139,6 +198,7 @@ public sealed class AzureCollector(ReadAzureCli read, int parallelism, Collector
             ? SelectSubscriptions(accounts)
             : await SelectManagementGroupAsync(accounts, settings.ManagementGroup.Trim(), cancellationToken);
         var multiple = subscriptions.Length > 1;
+        AzureLog.CaptureStarted(logger, AzureCapture.Current?.CorrelationId ?? "", subscriptions.Length);
         var notices = new ConcurrentBag<string>();
         var options = new ParallelOptions { MaxDegreeOfParallelism = parallelism, CancellationToken = cancellationToken };
 
@@ -157,7 +217,7 @@ public sealed class AzureCollector(ReadAzureCli read, int parallelism, Collector
         {
             if (!TryResource(item, TagFilter.None, out var resource))
             {
-                notices.Add("Azure returned a resource with an unsupported identifier.");
+                Gap(notices, "Azure returned a resource with an unsupported identifier.");
                 return;
             }
             // Resource Graph rows carry provider properties. Rows without them are read individually.
@@ -172,7 +232,7 @@ public sealed class AzureCollector(ReadAzureCli read, int parallelism, Collector
             {
                 details[resource.Id] = await read(token, "resource", "show", "--ids", resource.Id, "--subscription", subscription);
             }
-            catch (InvalidOperationException)
+            catch (InvalidOperationException error)
             {
                 if (resource.Type.Equals("Microsoft.Insights/activityLogAlerts", StringComparison.OrdinalIgnoreCase))
                 {
@@ -186,7 +246,7 @@ public sealed class AzureCollector(ReadAzureCli read, int parallelism, Collector
                     }
                 }
                 details[resource.Id] = item;
-                notices.Add($"Azure details unavailable for {QualifiedName(resource)} ({resource.Type}).");
+                Gap(notices, $"Azure details unavailable for {QualifiedName(resource)} ({resource.Type}).", error);
             }
         });
 
@@ -210,9 +270,9 @@ public sealed class AzureCollector(ReadAzureCli read, int parallelism, Collector
                         details[resource.Id] = item;
                 }
             }
-            catch (InvalidOperationException)
+            catch (InvalidOperationException error)
             {
-                notices.Add($"Subscription-scope collection unavailable or incomplete for {collection.Type}{In(subscription, multiple)}.");
+                Gap(notices, $"Subscription-scope collection unavailable or incomplete for {collection.Type}{In(subscription, multiple)}.", error);
             }
         });
 
@@ -227,9 +287,9 @@ public sealed class AzureCollector(ReadAzureCli read, int parallelism, Collector
                         "2022-04-01", subscription.Id, token))
                         roleNames.TryAdd(GetString(role, "name"), GetString(Value(role, "properties"), "roleName"));
                 }
-                catch (InvalidOperationException)
+                catch (InvalidOperationException error)
                 {
-                    notices.Add($"Role definitions unavailable{In(subscription, multiple)}. Access links use a generic label.");
+                    Gap(notices, $"Role definitions unavailable{In(subscription, multiple)}. Access links use a generic label.", error);
                 }
             });
         }
@@ -267,7 +327,7 @@ public sealed class AzureCollector(ReadAzureCli read, int parallelism, Collector
                     }
                     catch (Exception error) when (error is InvalidOperationException or JsonException)
                     {
-                        notices.Add($"Azure collection {collection} unavailable for {QualifiedName(parent)} ({parent.Type}).");
+                        Gap(notices, $"Azure collection {collection} unavailable for {QualifiedName(parent)} ({parent.Type}).", error);
                     }
                 }
             });
@@ -298,7 +358,7 @@ public sealed class AzureCollector(ReadAzureCli read, int parallelism, Collector
         var unconnected = components.Count(component => !snapshot.Connections.Any(link => Ids.Equals(link.From, component.Id) &&
             workspaces.ContainsKey(link.To)));
         if (unconnected > 0)
-            notices.Add($"{unconnected} Application Insights resource(s) send to no captured Log Analytics workspace, so their calls weren't read.");
+            Gap(notices, $"{unconnected} Application Insights resource(s) send to no captured Log Analytics workspace, so their calls weren't read.");
         if (workspaces.Count == 0)
             return snapshot with { Notices = Sorted(notices), Telemetry = new TelemetryWindow(to.AddDays(-days), to, 0) };
 
@@ -312,7 +372,7 @@ public sealed class AzureCollector(ReadAzureCli read, int parallelism, Collector
         }
         catch (Exception error) when (error is InvalidOperationException or JsonException)
         {
-            notices.Add("Azure CLI did not report the cloud's Log Analytics endpoint, so Application Insights calls weren't read.");
+            Gap(notices, "Azure CLI did not report the cloud's Log Analytics endpoint, so Application Insights calls weren't read.", error);
             return snapshot with { Notices = Sorted(notices) };
         }
 
@@ -332,8 +392,9 @@ public sealed class AzureCollector(ReadAzureCli read, int parallelism, Collector
             }
             catch (Exception error) when (error is InvalidOperationException or JsonException or KeyNotFoundException)
             {
-                notices.Add($"Application Insights calls unavailable from {byId.GetValueOrDefault(workspace.Key)?.Name ?? workspace.Key.Split('/')[^1]}. " +
-                    (error is AzureSignInException ? error.Message : "Reading the workspace's logs requires Reader or Log Analytics Reader."));
+                Gap(notices, $"Application Insights calls unavailable from {byId.GetValueOrDefault(workspace.Key)?.Name ?? workspace.Key.Split('/')[^1]}." +
+                    (error is AzureSignInException ? " " + error.Message
+                        : Transient(error) ? "" : " Reading the workspace's logs requires Reader or Log Analytics Reader."), error);
             }
         });
 
@@ -381,7 +442,7 @@ public sealed class AzureCollector(ReadAzureCli read, int parallelism, Collector
         }
         catch (Exception error) when (error is InvalidOperationException or JsonException)
         {
-            notices.Add("Microsoft Defender for Cloud recommendations unavailable.");
+            Gap(notices, "Microsoft Defender for Cloud recommendations unavailable.", error);
         }
 
         try
@@ -405,7 +466,7 @@ public sealed class AzureCollector(ReadAzureCli read, int parallelism, Collector
         }
         catch (Exception error) when (error is InvalidOperationException or JsonException)
         {
-            notices.Add("Azure Advisor recommendations unavailable.");
+            Gap(notices, "Azure Advisor recommendations unavailable.", error);
         }
 
         return read == 0 ? null : found.Where(item => ArmScope.SubscriptionOf(item.ResourceId).Length > 0)
@@ -444,7 +505,7 @@ public sealed class AzureCollector(ReadAzureCli read, int parallelism, Collector
         }
         catch (Exception error) when (error is InvalidOperationException or JsonException)
         {
-            notices.Add("Azure change history unavailable. Changes are not attributed.");
+            Gap(notices, "Azure change history unavailable. Changes are not attributed.", error);
             return null;
         }
 
@@ -569,7 +630,8 @@ public sealed class AzureCollector(ReadAzureCli read, int parallelism, Collector
             }
             catch (Exception error) when (error is InvalidOperationException or JsonException or FormatException)
             {
-                notices.Add($"Cost data unavailable{In(subscription, multiple)}. Cost Management Reader access is required.");
+                Gap(notices, $"Cost data unavailable{In(subscription, multiple)}." +
+                    (Transient(error) ? "" : " Cost Management Reader access is required."), error);
                 return;
             }
             foreach (var (key, amount) in subscriptionTotals)
@@ -624,7 +686,14 @@ public sealed class AzureCollector(ReadAzureCli read, int parallelism, Collector
         }
         catch (Exception error) when (error is InvalidOperationException or JsonException)
         {
-            notices.Add("Azure Resource Graph unavailable. Resource details were read individually.");
+            // Reading each resource on its own takes one request per resource. While Resource Graph is throttled or failing,
+            // that would add load in the middle of an outage, so the capture fails and can be tried again later.
+            if (error is AzureRequestException { Transient: true } busy)
+            {
+                AzureLog.NoFallbackWhileThrottled(logger, busy.Explanation);
+                throw;
+            }
+            Gap(notices, "Azure Resource Graph unavailable. Resource details were read individually.", error);
             var lists = await Task.WhenAll(subscriptions.Select(subscription =>
                 read(cancellationToken, "resource", "list", "--subscription", subscription.Id)));
             return lists.SelectMany(list => list.EnumerateArray()).ToList();

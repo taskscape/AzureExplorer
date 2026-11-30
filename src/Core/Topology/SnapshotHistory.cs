@@ -39,12 +39,13 @@ public static partial class SnapshotHistory
         var folder = FolderFor(snapshotPath);
         if (!Directory.Exists(folder))
             return [];
+        // A file whose name looks like an entry but holds an impossible time, such as month 13, is ignored.
         return Directory.EnumerateFiles(folder, "snapshot-*.json")
             .Select(path => EntryName().Match(Path.GetFileName(path)))
-            .Where(match => match.Success)
-            .Select(match => new SnapshotHistoryEntry(match.Value,
-                DateTimeOffset.ParseExact(match.Groups[1].Value, "yyyyMMdd'T'HHmmssfff'Z'", CultureInfo.InvariantCulture,
-                    DateTimeStyles.AssumeUniversal | DateTimeStyles.AdjustToUniversal), match.Groups[2].Value))
+            .Select(match => match.Success && DateTimeOffset.TryParseExact(match.Groups[1].Value, "yyyyMMdd'T'HHmmssfff'Z'",
+                CultureInfo.InvariantCulture, DateTimeStyles.AssumeUniversal | DateTimeStyles.AdjustToUniversal, out var captured)
+                ? new SnapshotHistoryEntry(match.Value, captured, match.Groups[2].Value) : null)
+            .OfType<SnapshotHistoryEntry>()
             .OrderByDescending(entry => entry.CapturedAt).ThenByDescending(entry => entry.Name, StringComparer.Ordinal)
             .ToArray();
     }

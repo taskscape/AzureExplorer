@@ -1,10 +1,13 @@
 using System.Collections.Concurrent;
+using System.Diagnostics;
 using System.Globalization;
 using System.Net;
 using System.Net.Http.Headers;
 using System.Text;
 using System.Text.Json;
 using AzureArchitecture.Topology;
+using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Logging.Abstractions;
 
 namespace AzureArchitecture.Collector;
 
@@ -17,29 +20,41 @@ public sealed class AzureRestTransport : IDisposable
 {
     private const string ArmVersion = "2021-04-01";
     private const int Attempts = 4;
+    private const string ResourceManager = "Azure Resource Manager";
+    private const string ResourceGraph = "Azure Resource Graph";
+    private const string LogAnalytics = "Log Analytics";
     private static readonly StringComparer Ids = StringComparer.OrdinalIgnoreCase;
     private readonly HttpClient client;
     private readonly ReadAzureCli cli;
+    private readonly ILogger logger;
     private readonly SemaphoreSlim tokenGate = new(1);
     private readonly SemaphoreSlim cloudGate = new(1);
     private readonly ConcurrentDictionary<string, string> tenants = new(Ids);
     private readonly ConcurrentDictionary<string, Lazy<Task<Dictionary<string, string>>>> versions = new(Ids);
     private readonly Dictionary<string, (string Token, DateTimeOffset Expires)> tokens = new(Ids);
+    // The UTC ticks until which each service is paused after throttling.
+    private readonly ConcurrentDictionary<string, long> pauses = new(StringComparer.Ordinal);
     private CloudEndpoints? cloud;
 
     private sealed record CloudEndpoints(Uri ResourceManager, string Audience, string? LogAnalytics, JsonElement Reported);
 
-    public AzureRestTransport(HttpMessageHandler? handler = null, ReadAzureCli? cli = null)
+    public AzureRestTransport(HttpMessageHandler? handler = null, ReadAzureCli? cli = null, ILogger? logger = null)
     {
-        client = handler is null ? new HttpClient(new HttpClientHandler { AllowAutoRedirect = false })
+        this.logger = logger ?? NullLogger.Instance;
+        // Connections are renewed every few minutes, so a long-running watch or web host follows DNS changes.
+        client = handler is null
+            ? new HttpClient(new SocketsHttpHandler { AllowAutoRedirect = false, PooledConnectionLifetime = TimeSpan.FromMinutes(5) })
             : new HttpClient(handler, disposeHandler: false);
         client.Timeout = TimeSpan.FromSeconds(100);
-        var azureCli = new Lazy<AzureCli>(() => new AzureCli());
+        var azureCli = new Lazy<AzureCli>(() => new AzureCli(this.logger));
         this.cli = cli ?? ((token, arguments) => azureCli.Value.ReadAsync(token, arguments));
     }
 
     // Caps the fallback backoff when Azure does not specify Retry-After.
     public TimeSpan MaxRetryDelay { get; init; } = TimeSpan.FromSeconds(30);
+
+    // The longest wait Azure may ask for before a retry. A longer one fails the request instead of stalling the capture.
+    public TimeSpan MaxServerDelay { get; init; } = TimeSpan.FromMinutes(2);
 
     public async Task<JsonElement> ReadAsync(CancellationToken cancellationToken, params string[] arguments)
     {
@@ -150,32 +165,43 @@ public sealed class AzureRestTransport : IDisposable
 
     // Sends a request to Resource Manager, or with a resource, to the cloud's Log Analytics API. Any other host,
     // or a resource the cloud doesn't report, is refused before a token is requested.
+    // Transient failures are retried with exponential backoff and jitter, waiting at least as long as Azure asks.
+    // Throttling pauses every request to the same service, so parallel readers don't each run into the limit.
     private async Task<JsonElement> SendAsync(string method, string url, string? body, string subscription, CancellationToken cancellationToken,
         string? resource = null)
     {
         var endpoints = await CloudAsync(cancellationToken);
-        var (host, audience, service) = (endpoints.ResourceManager, endpoints.Audience, "Azure Resource Manager");
+        var (host, audience, service) = (endpoints.ResourceManager, endpoints.Audience, ResourceManager);
         if (resource is not null)
         {
             if (endpoints.LogAnalytics is not { } logs || !logs.Equals(resource.TrimEnd('/'), StringComparison.OrdinalIgnoreCase))
                 throw new InvalidOperationException("Refused a request for an unknown Azure resource.");
-            (host, audience, service) = (new Uri(logs + "/"), logs, "Log Analytics");
+            (host, audience, service) = (new Uri(logs + "/"), logs, LogAnalytics);
         }
         var target = Uri.TryCreate(url, UriKind.Absolute, out var absolute) && absolute.Scheme is "https" or "http"
             ? absolute : new Uri(host, url);
         if (target.Scheme != Uri.UriSchemeHttps || !target.Host.Equals(host.Host, StringComparison.OrdinalIgnoreCase) ||
             target.Port != host.Port)
             throw new InvalidOperationException($"Refused a request outside {service}.");
+        // Resource Graph has its own per-user quota, separate from Resource Manager's.
+        if (service == ResourceManager && target.AbsolutePath.StartsWith("/providers/Microsoft.ResourceGraph/", StringComparison.OrdinalIgnoreCase))
+            service = ResourceGraph;
         var describe = $"{method.ToUpperInvariant()} {target.AbsolutePath}";
+        var capture = AzureCapture.Current;
 
         var refreshed = false;
         for (var attempt = 1; ; attempt++)
         {
+            await WaitForPauseAsync(service, cancellationToken);
             using var request = new HttpRequestMessage(new HttpMethod(method.ToUpperInvariant()), target);
             request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", await TokenAsync(subscription, audience, cancellationToken));
+            if (capture is not null)
+                request.Headers.TryAddWithoutValidation("x-ms-correlation-request-id", capture.CorrelationId);
             if (body is not null)
                 request.Content = new StringContent(body, Encoding.UTF8, "application/json");
 
+            capture?.CountRequest();
+            var started = Stopwatch.GetTimestamp();
             HttpResponseMessage response;
             try
             {
@@ -184,38 +210,60 @@ public sealed class AzureRestTransport : IDisposable
             catch (Exception error) when (error is HttpRequestException ||
                 error is TaskCanceledException && !cancellationToken.IsCancellationRequested)
             {
+                var reason = error is TaskCanceledException ? $"no answer within {client.Timeout.TotalSeconds:0} s" : "could not connect";
                 if (attempt < Attempts)
                 {
-                    await Task.Delay(Backoff(attempt), cancellationToken);
+                    var delay = Backoff(attempt);
+                    capture?.CountRetry();
+                    AzureLog.RequestRetrying(logger, service, describe, reason, (long)delay.TotalMilliseconds, "backoff", attempt, Attempts, null);
+                    await Task.Delay(delay, cancellationToken);
                     continue;
                 }
-                throw new InvalidOperationException($"{service} could not be reached for {describe}.", error);
+                throw Failed(new AzureRequestException($"{service} could not be reached for {describe}.", service, null, null, null,
+                    capture?.CorrelationId, attempt, transient: true, error), describe, reason);
             }
 
             using (response)
             {
                 var status = (int)response.StatusCode;
+                var requestId = Header(response, "x-ms-request-id") ?? Header(response, "request-id");
+                AzureLog.RequestCompleted(logger, service, describe, status, (long)Stopwatch.GetElapsedTime(started).TotalMilliseconds, attempt,
+                    requestId);
                 if (response.StatusCode == HttpStatusCode.Unauthorized && !refreshed)
                 {
                     // The cached token may have been revoked or expired early. Request a new one once.
                     refreshed = true;
+                    AzureLog.TokenRejected(logger, service, describe);
                     await ForgetTokenAsync(subscription, audience, cancellationToken);
                     attempt--;
                     continue;
                 }
-                if (status is 429 or 500 or 502 or 503 or 504 && attempt < Attempts)
-                {
-                    var delay = response.Headers.RetryAfter?.Delta ??
-                        (response.Headers.RetryAfter?.Date is { } date ? date - DateTimeOffset.UtcNow : Backoff(attempt));
-                    // An unrepresentable wait ends this request instead of retrying before Azure asked us to.
-                    if (delay.TotalMilliseconds <= uint.MaxValue - 1)
-                    {
-                        await Task.Delay(delay < TimeSpan.Zero ? TimeSpan.Zero : delay, cancellationToken);
-                        continue;
-                    }
-                }
                 if (!response.IsSuccessStatusCode)
-                    throw new InvalidOperationException($"{service} returned HTTP {status} for {describe}.");
+                {
+                    var code = AzureRequestException.ReadErrorCode(await ReadErrorBodyAsync(response, cancellationToken));
+                    var reason = $"HTTP {status}" + (code is null ? "" : $" ({code})");
+                    var transient = AzureRequestException.IsTransientStatus(status);
+                    if (status == 429)
+                        capture?.CountThrottled();
+                    if (transient && attempt < Attempts)
+                    {
+                        var (delay, source) = RetryDelay(response, attempt);
+                        if (delay <= MaxServerDelay)
+                        {
+                            if (status == 429)
+                                Pause(service, delay);
+                            capture?.CountRetry();
+                            AzureLog.RequestRetrying(logger, service, describe, reason, (long)delay.TotalMilliseconds, source, attempt, Attempts,
+                                requestId);
+                            await Task.Delay(delay, cancellationToken);
+                            continue;
+                        }
+                        // A capture that stalls for that long is worse than a notice, and retrying sooner than asked is refused.
+                        AzureLog.RetryDelayTooLong(logger, service, describe, (long)delay.TotalMilliseconds, (long)MaxServerDelay.TotalMilliseconds);
+                    }
+                    throw Failed(new AzureRequestException($"{service} returned {reason} for {describe}.", service, status, code, requestId,
+                        capture?.CorrelationId, attempt, transient), describe, reason);
+                }
 
                 var text = await response.Content.ReadAsStringAsync(cancellationToken);
                 if (string.IsNullOrWhiteSpace(text))
@@ -231,9 +279,71 @@ public sealed class AzureRestTransport : IDisposable
                 }
             }
         }
+
+        AzureRequestException Failed(AzureRequestException error, string operation, string reason)
+        {
+            capture?.CountFailure();
+            AzureLog.RequestFailed(logger, error.Service, operation, reason, error.Attempts, error.Status, error.ErrorCode, error.RequestId,
+                error.CorrelationId);
+            return error;
+        }
     }
 
-    private TimeSpan Backoff(int attempt) => TimeSpan.FromMilliseconds(Math.Min(MaxRetryDelay.TotalMilliseconds, 500 * Math.Pow(2, attempt - 1)));
+    // Exponential backoff with jitter, so parallel readers that failed together don't retry together.
+    private TimeSpan Backoff(int attempt)
+    {
+        var ceiling = Math.Min(MaxRetryDelay.TotalMilliseconds, 500 * Math.Pow(2, attempt - 1));
+        return TimeSpan.FromMilliseconds(ceiling / 2 + Random.Shared.NextDouble() * ceiling / 2);
+    }
+
+    // How long Azure asked to wait: Retry-After, the millisecond variants some services send, or for Resource Graph
+    // the time until the user's quota resets. Without any of them, the backoff.
+    private (TimeSpan Delay, string Source) RetryDelay(HttpResponseMessage response, int attempt)
+    {
+        TimeSpan? asked = response.Headers.RetryAfter?.Delta ??
+            (response.Headers.RetryAfter?.Date is { } date ? date - DateTimeOffset.UtcNow : null);
+        var source = "Retry-After";
+        if (asked is null && (Header(response, "retry-after-ms") ?? Header(response, "x-ms-retry-after-ms")) is { } milliseconds &&
+            double.TryParse(milliseconds, NumberStyles.Float, CultureInfo.InvariantCulture, out var value) && value is >= 0 and < 1e9)
+            (asked, source) = (TimeSpan.FromMilliseconds(value), "retry-after-ms");
+        if (asked is null && response.StatusCode == HttpStatusCode.TooManyRequests &&
+            Header(response, "x-ms-user-quota-resets-after") is { } resets &&
+            TimeSpan.TryParse(resets, CultureInfo.InvariantCulture, out var reset))
+            (asked, source) = (reset, "quota reset");
+        if (asked is { } delay)
+            return (delay < TimeSpan.Zero ? TimeSpan.Zero : delay, source);
+        return (Backoff(attempt), "backoff");
+    }
+
+    private async Task WaitForPauseAsync(string service, CancellationToken cancellationToken)
+    {
+        if (pauses.TryGetValue(service, out var until) && until - DateTimeOffset.UtcNow.UtcTicks is > 0 and var remaining)
+            await Task.Delay(TimeSpan.FromTicks(remaining), cancellationToken);
+    }
+
+    private void Pause(string service, TimeSpan delay)
+    {
+        var until = DateTimeOffset.UtcNow.Add(delay).UtcTicks;
+        if (until <= pauses.GetValueOrDefault(service))
+            return;
+        pauses.AddOrUpdate(service, until, (_, known) => Math.Max(known, until));
+        AzureLog.ThrottlePause(logger, service, (long)delay.TotalMilliseconds);
+    }
+
+    private static async Task<string?> ReadErrorBodyAsync(HttpResponseMessage response, CancellationToken cancellationToken)
+    {
+        try
+        {
+            return await response.Content.ReadAsStringAsync(cancellationToken);
+        }
+        catch (Exception error) when (error is HttpRequestException or IOException or InvalidOperationException)
+        {
+            return null;
+        }
+    }
+
+    private static string? Header(HttpResponseMessage response, string name) =>
+        response.Headers.TryGetValues(name, out var values) && values.FirstOrDefault() is { Length: > 0 and <= 200 } value ? value : null;
 
     private async Task<CloudEndpoints> CloudAsync(CancellationToken cancellationToken)
     {
@@ -274,11 +384,26 @@ public sealed class AzureRestTransport : IDisposable
         {
             if (tokens.TryGetValue(key, out var cached) && cached.Expires > DateTimeOffset.UtcNow.AddMinutes(5))
                 return cached.Token;
-            var result = await cli(cancellationToken, "account", "get-access-token", "--resource", audience,
-                tenants.TryGetValue(subscription, out var tenant) ? "--tenant" : "--subscription", tenant ?? subscription);
+            var capture = AzureCapture.Current;
+            if (capture?.SignInFailure is { } earlier)
+                throw earlier;
+            JsonElement result;
+            string? tenant;
+            try
+            {
+                result = await cli(cancellationToken, "account", "get-access-token", "--resource", audience,
+                    tenants.TryGetValue(subscription, out tenant) ? "--tenant" : "--subscription", tenant ?? subscription);
+            }
+            catch (AzureSignInException error) when (capture is not null)
+            {
+                capture.SignInFailure = error;
+                throw;
+            }
             if (Text(result, "accessToken") is not { Length: > 0 } token)
                 throw new InvalidOperationException("Azure CLI returned no access token. Run az login.");
-            tokens[key] = (token, Expiry(result));
+            var expires = Expiry(result);
+            tokens[key] = (token, expires);
+            AzureLog.TokenObtained(logger, audience, tenant ?? "of subscription " + subscription, expires);
             return token;
         }
         finally

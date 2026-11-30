@@ -22,7 +22,7 @@ internal static class VisualiserApplication
         builder.Services.AddHttpClient<OpenAiTopologyExtractor>(client => client.Timeout = TimeSpan.FromSeconds(80))
             .ConfigurePrimaryHttpMessageHandler(() => new HttpClientHandler { AllowAutoRedirect = false });
         // Refresh Azure reads Resource Manager over HTTPS by default. Architecture:Transport=cli starts Azure CLI per request.
-        builder.Services.AddSingleton(_ => new AzureRestTransport());
+        builder.Services.AddSingleton(services => new AzureRestTransport(logger: services.GetRequiredService<ILogger<AzureRestTransport>>()));
         builder.Services.AddSingleton<CaptureAzureSnapshot>(services =>
         {
             var costDays = Math.Clamp(builder.Configuration.GetValue("Architecture:CostDays", 0), 0, 365);
@@ -35,11 +35,13 @@ internal static class VisualiserApplication
                 Costs = costDays > 0,
                 CostDays = Math.Max(1, costDays),
                 ChangeDays = Math.Clamp(builder.Configuration.GetValue("Architecture:ChangeDays", 0), 0, AzureCollector.MaximumChangeDays),
-                TelemetryDays = Math.Clamp(builder.Configuration.GetValue("Architecture:TelemetryDays", 0), 0, ObservedCalls.MaximumDays)
+                TelemetryDays = Math.Clamp(builder.Configuration.GetValue("Architecture:TelemetryDays", 0), 0, ObservedCalls.MaximumDays),
+                Timeout = TimeSpan.FromMinutes(Math.Clamp(builder.Configuration.GetValue("Architecture:CaptureTimeoutMinutes", 30), 1, 240))
             };
             var cli = string.Equals(builder.Configuration["Architecture:Transport"], "cli", StringComparison.OrdinalIgnoreCase);
-            return token => new AzureCollector(cli ? new AzureCli().ReadAsync : services.GetRequiredService<AzureRestTransport>().ReadAsync,
-                6, options).CollectAsync(token);
+            var logs = services.GetRequiredService<ILoggerFactory>();
+            return token => new AzureCollector(cli ? new AzureCli(logs.CreateLogger<AzureCli>()).ReadAsync
+                : services.GetRequiredService<AzureRestTransport>().ReadAsync, 6, options, logs.CreateLogger<AzureCollector>()).CollectAsync(token);
         });
         builder.Services.AddSingleton<TopologyRefreshService>();
         builder.Services.AddHostedService(services => services.GetRequiredService<TopologyRefreshService>());
