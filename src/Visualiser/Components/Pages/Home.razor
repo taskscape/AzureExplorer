@@ -9,6 +9,14 @@
 
 <PageTitle>Azure Topology</PageTitle>
 
+@* The page can render while OnParametersSetAsync still awaits the first read of a compared capture, before the model
+   exists, for example when a comparison link is opened or a page reconnects right after the visualiser starts. *@
+@if (model is null)
+{
+    <div class="empty-map" role="status"><p>Loading the topology…</p></div>
+}
+else
+{
 <header class="app-header">
     <a class="wordmark" href="/" aria-label="Azure Topology home">
         <span class="brand-mark"><Icon Name="brand" Size="23" /></span>
@@ -221,6 +229,7 @@
 </div>
 </CascadingValue>
 </CascadingValue>
+}
 
 @code {
     private string ToolbarIcon => Model.View switch

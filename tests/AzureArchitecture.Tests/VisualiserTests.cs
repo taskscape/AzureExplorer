@@ -672,6 +672,20 @@ public sealed class VisualiserTests(BrowserFixture fixture) : IClassFixture<Brow
     }
 
     [Fact]
+    public async Task Opens_a_comparison_link_before_the_compared_capture_has_been_read()
+    {
+        // The first read of an archived capture is asynchronous, so the page renders before its model exists. That happens
+        // when a bookmarked comparison is opened, or a page reconnects, right after the visualiser starts.
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(25));
+        var host = await NavigateToIsolatedHostAsync(timeout.Token, seedHistory: true);
+        var earlier = host.RefreshService.Current.History[^1].Name;
+
+        await page.GotoAsync($"{host.Address.TrimEnd('/')}/?view=changes&compare={earlier}");
+
+        await Expect(page.GetByLabel("Change summary")).ToContainTextAsync("2 changed");
+    }
+
+    [Fact]
     public async Task Fits_the_chart_to_the_window_and_zooms_with_ctrl_and_the_wheel()
     {
         await ShowResourceMapAsync();
