@@ -78,7 +78,7 @@ public sealed class VisualiserTests(BrowserFixture fixture) : IClassFixture<Brow
     {
         await Expect(page.GetByRole(AriaRole.Heading, new() { Name = "Azure topology", Exact = true })).ToBeVisibleAsync();
         var metrics = page.Locator(".metrics");
-        await Expect(metrics.Locator(".metric").Filter(new() { HasText = "Relationships" })).ToContainTextAsync("48");
+        await Expect(metrics.Locator(".metric").Filter(new() { HasText = "Relationships" })).ToContainTextAsync("49");
         await Expect(metrics.Locator(".metric").Filter(new() { HasText = "Source documents" })).ToContainTextAsync("3");
         await Expect(Node("rg-northstar-messaging")).ToBeVisibleAsync();
         await Expect(Node("Warsaw Fulfillment Systems")).ToContainTextAsync("on-premises Warsaw DC");
@@ -112,18 +112,20 @@ public sealed class VisualiserTests(BrowserFixture fixture) : IClassFixture<Brow
         await Expect(page.GetByText("Role and policy assignments, budgets and diagnostic settings are hidden.", new() { Exact = false })).ToBeVisibleAsync();
         await Expect(Chart.Locator(".map-node")).ToHaveCountAsync(63);
         await Expect(Node("require-private-data")).ToHaveCountAsync(0);
-        await Expect(Chart.Locator("path.edge")).ToHaveCountAsync(40);
+        await Expect(Chart.Locator("path.edge")).ToHaveCountAsync(41);
         await page.GetByRole(AriaRole.Checkbox, new() { Name = "Governance" }).CheckAsync();
         await Expect(page).ToHaveURLAsync(new Regex(@"[?&]gov=true"));
         await Expect(Chart.Locator(".map-node")).ToHaveCountAsync(69);
         await Expect(Node("require-private-data")).ToBeVisibleAsync();
         // Generic ARM references are hidden until requested.
-        await Expect(Chart.Locator("path.edge")).ToHaveCountAsync(44);
+        await Expect(Chart.Locator("path.edge")).ToHaveCountAsync(45);
         var reference = Edge("ARM reference", "order-routing-origin", "order-routing-api");
         await Expect(reference).ToHaveCountAsync(0);
         await page.GetByRole(AriaRole.Checkbox, new() { Name = "ARM references" }).CheckAsync();
-        await Expect(Chart.Locator("path.edge")).ToHaveCountAsync(48);
+        await Expect(Chart.Locator("path.edge")).ToHaveCountAsync(49);
         await Expect(page).ToHaveURLAsync(new Regex(@"[?&]refs=true"));
+        // The nightly export runs outside Azure, so its calls are drawn from the Application Insights resource it reports to.
+        await Expect(Edge("Observed calls", "appi-order-routing", "fulfillment-db")).ToHaveCountAsync(1);
         await Expect(Edge("Configured data path", "appi-order-routing", "law-northstar-operations"))
             .ToHaveTextAsync("Application telemetry → Log Analytics");
         await Expect(Edge("Azure dependency", "order-routing-api", "asp-northstar-commerce")).ToHaveTextAsync("App Service hosting");

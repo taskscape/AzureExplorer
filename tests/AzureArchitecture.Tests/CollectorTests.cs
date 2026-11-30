@@ -343,6 +343,69 @@ public sealed class CollectorTests
         Assert.Equal(["account list"], replay.Requests);
     }
 
+    [Fact]
+    public void Turns_an_expired_azure_cli_sign_in_into_the_command_that_fixes_it()
+    {
+        const string revoked = "ERROR: V2Error: invalid_grant AADSTS50173: The provided grant has expired due to it being revoked, a fresh " +
+            "auth token is needed. The user might have changed or reset their password. Trace ID: 1930af6c-b59c-4b85-aa5c-33bd5fbc5300 " +
+            "Correlation ID: aea24265-1940-4200-a25a-dcec743b38d0\nRun the command below to authenticate interactively; additional " +
+            "arguments may be added as needed:\naz logout\naz login --tenant \"D9C863F3-C92A-4944-8F57-7911B9034922\" --scope " +
+            "\"https://management.core.windows.net//.default\"\n";
+
+        var error = AzureSignInException.FromCliError(revoked);
+
+        Assert.Equal("Azure CLI needs a new sign-in (AADSTS50173). Run az login --tenant d9c863f3-c92a-4944-8f57-7911b9034922, then try again.",
+            error!.Message);
+        Assert.IsAssignableFrom<InvalidOperationException>(error);
+        Assert.Equal("Azure CLI needs a new sign-in. Run az login, then try again.",
+            AzureSignInException.FromCliError("ERROR: Please run 'az login' to setup account.\n")!.Message);
+        // Other failures keep their existing handling.
+        Assert.Null(AzureSignInException.FromCliError("ERROR: (ResourceNotFound) The Resource 'Microsoft.Web/sites/app' was not found."));
+        Assert.Null(AzureSignInException.FromCliError(""));
+    }
+
+    [Fact]
+    public async Task Fails_the_capture_on_a_sign_in_failure_that_a_single_read_would_only_report_as_a_notice()
+    {
+        var replay = new AzureCliReplay();
+        var failures = 0;
+        var collector = new AzureCollector(async (token, arguments) =>
+        {
+            if (arguments.Any(argument => argument.Contains("securityresources", StringComparison.Ordinal)))
+            {
+                Interlocked.Increment(ref failures);
+                throw new AzureSignInException("Azure CLI needs a new sign-in (AADSTS50173). Run az login, then try again.");
+            }
+            return await replay.ReadAsync(token, arguments);
+        }, 6);
+
+        // A refused recommendations query only adds a notice, but a missing sign-in would make the capture look
+        // as if resources had been removed, so the last good capture is kept instead.
+        var error = await Assert.ThrowsAsync<AzureSignInException>(() => collector.CollectAsync(CancellationToken.None));
+        Assert.StartsWith("Azure CLI needs a new sign-in", error.Message, StringComparison.Ordinal);
+        Assert.Equal(1, failures);
+
+        // The next capture starts afresh.
+        var working = new AzureCollector(replay.ReadAsync, 6);
+        Assert.NotEmpty((await working.CollectAsync(CancellationToken.None)).Resources);
+    }
+
+    [Fact]
+    public async Task Reports_a_log_analytics_sign_in_failure_as_a_notice_and_keeps_the_capture()
+    {
+        var replay = new AzureCliReplay { Options = new() { TelemetryDays = 7 } };
+        var collector = new AzureCollector((token, arguments) =>
+            arguments.Contains(AzureCliReplay.LogAnalytics)
+                ? throw new AzureSignInException("Azure CLI needs a new sign-in (AADSTS65001). Run az login, then try again.")
+                : replay.ReadAsync(token, arguments), 6, replay.Options);
+
+        var snapshot = await collector.CollectAsync(CancellationToken.None);
+
+        Assert.DoesNotContain(snapshot.Connections, link => link.Source == EvidenceSource.Telemetry);
+        Assert.Contains("Application Insights calls unavailable from law-northstar-operations. Azure CLI needs a new sign-in (AADSTS65001). " +
+            "Run az login, then try again.", snapshot.Notices);
+    }
+
     private static TopologyResource Find(AzureSnapshot snapshot, string name) =>
         Assert.Single(snapshot.Resources, resource => resource.Name == name);
 }

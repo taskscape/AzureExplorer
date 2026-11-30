@@ -2,6 +2,7 @@ using System.Collections.Concurrent;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
+using AzureArchitecture.Collector;
 using AzureArchitecture.Topology;
 
 namespace AzureArchitecture.Visualiser.Services;
@@ -257,7 +258,8 @@ internal sealed class TopologyRefreshService : BackgroundService
             }
             catch (Exception error) when (error is IOException or UnauthorizedAccessException or JsonException or InvalidOperationException)
             {
-                notice = "Azure refresh failed. Check Azure CLI sign-in, subscription permissions and the snapshot path.";
+                notice = error is AzureSignInException ? "Azure refresh failed. " + error.Message
+                    : "Azure refresh failed. Check Azure CLI sign-in, subscription permissions and the snapshot path.";
             }
             await RefreshAsync(cancellationToken);
         }

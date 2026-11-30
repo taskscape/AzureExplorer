@@ -69,7 +69,8 @@ public sealed class AzureCli
         }
 
         if (process.ExitCode != 0)
-            throw new InvalidOperationException($"Azure CLI {arguments[0]} {arguments[1]} returned exit code {process.ExitCode}.");
+            throw AzureSignInException.FromCliError(await errors) ??
+                new InvalidOperationException($"Azure CLI {arguments[0]} {arguments[1]} returned exit code {process.ExitCode}.");
 
         try
         {
