@@ -1,0 +1,350 @@
+using System.Globalization;
+using AzureArchitecture.Topology;
+using AzureArchitecture.Visualiser.Components.Pages;
+
+namespace AzureArchitecture.Visualiser.Components.Explorer;
+
+internal sealed record TraceStep(MapNode Node, int Distance);
+
+internal sealed record TraceResult(string Root, TraceMode Mode, int? Depth, TraceStep[] Reached, int Groups);
+
+// What one address shows: the chart, the selection and its relationships, and the filtered inventory. A model
+// is created for each address and state. The chart is laid out on first use and reused by the next model when
+// only the selection changed.
+internal sealed class ExplorerModel
+{
+    private static readonly StringComparer Ids = StringComparer.OrdinalIgnoreCase;
+    private MapLayout? layout;
+    private TraceResult? trace;
+    private Connection[]? inspected;
+    private TopologyResource[]? inventory;
+
+    public ExplorerModel(TopologyIndex index, ExplorerOptions requested, ExplorerModel? previous = null)
+    {
+        Index = index;
+        var options = requested with { GroupBy = index.GroupBy, Query = requested.Query.Trim() };
+        if (options.View != ExplorerView.Overview)
+            options = options with { Group = null, Resource = null };
+        if (options.Resource is not null)
+        {
+            options = index.FindAny(options.Resource) is { } focused
+                ? options with { Resource = focused.Id, Group = index.GroupKey(focused) }
+                : Reset(options);
+        }
+        else if (options.Group is not null && !index.IsGroup(options.Group))
+            options = Reset(options);
+        Options = options;
+        if (options.Selection is not null && SelectedNode is null)
+            Options = options with { Selection = null };
+
+        if (previous is not null && ReferenceEquals(previous.Index, index) && Equals(previous.LayoutKey, LayoutKey))
+            (layout, trace) = (previous.layout, previous.trace);
+
+        static ExplorerOptions Reset(ExplorerOptions options) =>
+            options with { View = ExplorerView.Overview, Group = null, Resource = null, Selection = null };
+    }
+
+    public TopologyIndex Index { get; }
+    public ExplorerOptions Options { get; }
+    public ExplorerView View => Options.View;
+    public string? ScopeGroup => Options.Group;
+    public string? ScopeResource => Options.Resource;
+    public string? Selection => Options.Selection;
+    public string Query => Options.Query;
+    public bool IsChart => View is ExplorerView.Overview or ExplorerView.ResourceMap;
+    public bool IsFullMap => View == ExplorerView.ResourceMap;
+    // The overview without an open group or resource shows groups rather than resources.
+    public bool GroupLevel => View == ExplorerView.Overview && ScopeGroup is null && ScopeResource is null;
+    public bool Folded => IsFullMap && !Options.ShowChildren && Query.Length == 0;
+
+    private object LayoutKey => (View, ScopeGroup, ScopeResource, Query, Options.FlowOnly, Options.ShowReferences, Options.ShowChildren,
+        Options.ExposedOnly, (Options.Trace, Options.Depth, Options.Trace == TraceMode.Off ? null : Selection));
+
+    public string Title => ScopeResource is not null ? Index.FindAny(ScopeResource)?.Name ?? "Resource"
+        : ScopeGroup is not null ? Index.GroupTitle(ScopeGroup)
+        : View switch
+        {
+            ExplorerView.ResourceMap => "Resource map",
+            ExplorerView.Inventory => "Resource inventory",
+            ExplorerView.Changes => "Changes",
+            ExplorerView.Drift => "Documentation drift",
+            ExplorerView.Security => "Security review",
+            _ => "Azure topology"
+        };
+
+    public string Description => ScopeResource is not null ? "Composition, upstream dependencies and downstream data paths."
+        : ScopeGroup is not null ? "Resources in this group and their connections across the topology."
+        : View switch
+        {
+            ExplorerView.Inventory => "Browse resources and open their connections.",
+            ExplorerView.ResourceMap => "Explore individual resources and their connections across all groups.",
+            ExplorerView.Changes => "Resources, settings and Azure relationships added, removed or changed since an earlier capture.",
+            ExplorerView.Drift => "Documented relationships compared with the captured Azure configuration.",
+            ExplorerView.Security => "Network exposure and settings that weaken security, read from the captured configuration.",
+            _ => Index.GroupBy is null ? "Explore resource groups, dependencies and data flows."
+                : $"Explore resources grouped by their {Index.GroupBy} tag."
+        };
+
+    public MapLayout Layout
+    {
+        get
+        {
+            if (layout is null)
+                (layout, trace) = Build();
+            return layout;
+        }
+    }
+
+    // The traced set for the current selection, or null when no trace is active.
+    public TraceResult? Trace
+    {
+        get
+        {
+            _ = Layout;
+            return trace;
+        }
+    }
+
+    public MapNode? SelectedNode => Index.FindAny(Selection) is { } selected ? Index.ResourceNode(selected)
+        : Index.IsGroup(Selection) ? Index.GroupNode(Selection!) : null;
+
+    public Connection[] InspectedLinks => inspected ??= SelectedNode is not { } selected ? []
+        : FilteredLinks().Where(link => InSelection(link.From, selected) || InSelection(link.To, selected))
+            .OrderBy(link => link.Kind == ConnectionKind.DataFlow ? 0 : 1)
+            .ThenBy(link => link.Channel, Ids).ToArray();
+
+    // A trace runs on the resource map, or on the overview for a group.
+    public bool CanTrace(MapNode node) => node.Mark != NodeMark.Removed &&
+        (node.Resource is not null || node.Group is not null && View == ExplorerView.Overview && ScopeGroup is null);
+
+    public IEnumerable<Connection> FilteredLinks() => Filter(Index.AzureLinks.Concat(Index.DocumentLinks));
+
+    // Generic ARM references are hidden unless asked for, because they rarely describe an architectural link.
+    private IEnumerable<Connection> Filter(IEnumerable<Connection> links)
+    {
+        if (!Options.ShowReferences)
+            links = links.Where(link => link.Kind != ConnectionKind.Reference);
+        return Options.FlowOnly ? links.Where(link => link.Kind == ConnectionKind.DataFlow) : links;
+    }
+
+    public bool Matches(TopologyResource resource) =>
+        (Query.Length == 0 || Contains(resource.Name) || Contains(resource.Type) || Contains(Index.GroupTitle(resource.Group)) ||
+            resource.External && Contains(Index.GroupTitle(Index.GroupKey(resource))) ||
+            resource.Tags?.Any(tag => Contains(tag.Value) || Contains($"{tag.Key}={tag.Value}")) == true) &&
+        (!Options.ExposedOnly || Index.ExposureOf(resource) == Exposure.Public);
+
+    private bool Contains(string value) => value.Contains(Query, StringComparison.OrdinalIgnoreCase);
+
+    private bool InSelection(string id, MapNode selected) => selected.Group is not null
+        ? Index.Find(id) is { } resource && Ids.Equals(Index.GroupKey(resource), selected.Group)
+        : Ids.Equals(id, selected.Key) || id.StartsWith(selected.Key + "/", StringComparison.OrdinalIgnoreCase);
+
+    private (MapLayout, TraceResult?) Build()
+    {
+        var (nodes, endpoint) = ScopeResource is not null && Index.FindAny(ScopeResource) is { } resource ? ResourceChart(resource)
+            : ScopeGroup is not null ? GroupChart(ScopeGroup)
+            : View == ExplorerView.ResourceMap ? FullChart() : Overview();
+        var visible = nodes.DistinctBy(node => node.Key, Ids).ToArray();
+        var edges = Edges(visible, endpoint);
+        if (TraceRoot(visible, endpoint) is { } root)
+        {
+            var result = ApplyTrace(visible, edges, root);
+            return (MapLayout.Fit(result.Nodes, result.Edges), result.Trace);
+        }
+        return (MapLayout.Fit(visible, edges), null);
+    }
+
+    private MapEdge[] Edges(MapNode[] nodes, Func<string, string?> endpoint)
+    {
+        var keys = nodes.Select(node => node.Key).ToHashSet(Ids);
+        var links = FilteredLinks().Select(link => (Link: link, Removed: false));
+        // Relationships removed since the compared capture are drawn between the cards that remain.
+        if (Index.Diff is not null && !GroupLevel)
+            links = links.Concat(Filter(Index.RemovedLinks).Select(link => (Link: link, Removed: true)));
+        return links.Select(entry => (From: endpoint(entry.Link.From), To: endpoint(entry.Link.To), entry.Link, entry.Removed))
+            .Where(entry => entry.From is not null && entry.To is not null && !Ids.Equals(entry.From, entry.To) &&
+                keys.Contains(entry.From) && keys.Contains(entry.To))
+            .GroupBy(entry => (entry.From!.ToUpperInvariant(), entry.To!.ToUpperInvariant(), entry.Link.Source, entry.Link.Kind, entry.Removed))
+            .Select(group => new MapEdge(group.First().From!, group.First().To!, group.Select(entry => entry.Link).ToArray(), group.Key.Removed))
+            .ToArray();
+    }
+
+    // Child resources are folded into their topmost parent unless asked for or searched, so a large estate stays readable.
+    private (IEnumerable<MapNode>, Func<string, string?>) FullChart()
+    {
+        var candidates = Index.Diff is null ? Index.Resources : Index.Resources.Concat(Index.Ghosts);
+        var nodes = candidates
+            .Where(resource => Matches(resource) || Folded && Options.ExposedOnly && Index.HasExposedChild(resource.Id))
+            .Where(resource => !Folded || Index.FindAny(resource.ParentId) is null)
+            .OrderBy(Index.GroupKey, Ids).ThenBy(resource => resource.Id, Ids)
+            .Select(resource => Index.ResourceNode(resource) is var node && Folded && !node.Exposed && Index.HasExposedChild(resource.Id)
+                ? node with { Exposed = true } : node);
+        return (nodes, Folded ? id => Index.RootOf(id) : id => id);
+    }
+
+    private (IEnumerable<MapNode>, Func<string, string?>) Overview()
+    {
+        var keys = Index.GroupKeys.Concat(Index.Resources.Where(resource => resource.External).Select(Index.GroupKey)).Distinct(Ids).ToList();
+        if (Query.Length > 0 || Options.ExposedOnly)
+        {
+            var matchingGroups = Index.Resources.Where(Matches).Select(Index.GroupKey).ToHashSet(Ids);
+            keys = keys.Where(key => Query.Length > 0 && !Options.ExposedOnly && Contains(Index.GroupTitle(key)) || matchingGroups.Contains(key))
+                .ToList();
+        }
+
+        var groupLinks = FilteredLinks().Select(link => (From: Index.Find(link.From), To: Index.Find(link.To)))
+            .Where(link => link.From is not null && link.To is not null)
+            .Select(link => (From: Index.GroupKey(link.From!), To: Index.GroupKey(link.To!))).ToArray();
+        var crossGroup = groupLinks.Where(link => !Ids.Equals(link.From, link.To)).ToArray();
+        var crossSources = crossGroup.Select(link => link.From).ToHashSet(Ids);
+        var crossTargets = crossGroup.Select(link => link.To).ToHashSet(Ids);
+        var linkGroups = groupLinks.SelectMany(link => new[] { link.From, link.To }).ToHashSet(Ids);
+        var nodes = keys.Select(Index.GroupNode)
+            .OrderBy(node => crossSources.Contains(node.Key) ? 0 : crossTargets.Contains(node.Key) ? 1 : 2)
+            .ThenByDescending(node => linkGroups.Contains(node.Key)).ThenBy(node => node.Name, Ids);
+        return (nodes, id => Index.Find(id) is { } resource ? Index.GroupKey(resource) : null);
+    }
+
+    private (IEnumerable<MapNode>, Func<string, string?>) GroupChart(string group)
+    {
+        var members = Index.GroupMembers[group].Concat(Index.Ghosts.Where(ghost => Ids.Equals(Index.GroupKey(ghost), group))).ToArray();
+        var partition = members.ToDictionary(resource => resource.Id, resource => AncestorInGroup(resource, group).Id, Ids);
+        var roots = members.Where(resource => Ids.Equals(partition[resource.Id], resource.Id));
+        var related = Edgeable().Where(link => partition.ContainsKey(link.From) || partition.ContainsKey(link.To))
+            .SelectMany(link => new[] { link.From, link.To }).Where(id => !partition.ContainsKey(id))
+            .Distinct(Ids).Select(Index.FindAny).OfType<TopologyResource>();
+        var matchedRoots = members.Where(Matches).Select(resource => partition[resource.Id]).ToHashSet(Ids);
+        var nodes = roots.Where(resource => matchedRoots.Contains(resource.Id))
+            .OrderBy(resource => resource.Name, Ids).Concat(related.Where(Matches).OrderBy(resource => resource.Name, Ids));
+        return (nodes.Select(Index.ResourceNode), id => partition.GetValueOrDefault(id, id));
+    }
+
+    private (IEnumerable<MapNode>, Func<string, string?>) ResourceChart(TopologyResource root)
+    {
+        var prefix = root.Id + "/";
+        var candidates = Index.Diff is null ? Index.Resources : Index.Resources.Concat(Index.Ghosts);
+        var children = candidates.Where(resource => resource.Id.StartsWith(prefix, StringComparison.OrdinalIgnoreCase)).ToArray();
+        var ids = children.Select(resource => resource.Id).Append(root.Id).ToHashSet(Ids);
+        var partition = children.ToDictionary(resource => resource.Id, resource =>
+        {
+            var cursor = resource;
+            while (Index.FindAny(cursor.ParentId) is { } parent && !Ids.Equals(parent.Id, root.Id) && ids.Contains(parent.Id))
+                cursor = parent;
+            return cursor.Id;
+        }, Ids);
+        partition.Add(root.Id, root.Id);
+        var immediate = children.Where(resource => Ids.Equals(partition[resource.Id], resource.Id));
+        var related = Edgeable().Where(link => ids.Contains(link.From) || ids.Contains(link.To))
+            .SelectMany(link => new[] { link.From, link.To }).Where(id => !ids.Contains(id))
+            .Distinct(Ids).Select(Index.FindAny).OfType<TopologyResource>();
+        var matchedChildren = children.Where(Matches).Select(resource => partition[resource.Id]).ToHashSet(Ids);
+        var nodes = new[] { root }.Concat(immediate.Where(resource => matchedChildren.Contains(resource.Id))
+                .OrderBy(resource => resource.Name, Ids))
+            .Concat(related.Where(Matches).OrderBy(resource => resource.Name, Ids));
+        return (nodes.Select(Index.ResourceNode), id => partition.GetValueOrDefault(id, id));
+    }
+
+    // Links that place peers on a group or resource chart, including links removed since the compared capture.
+    private IEnumerable<Connection> Edgeable() => Index.Diff is null ? FilteredLinks() : FilteredLinks().Concat(Filter(Index.RemovedLinks));
+
+    private TopologyResource AncestorInGroup(TopologyResource resource, string group)
+    {
+        while (Index.FindAny(resource.ParentId) is { } parent && Ids.Equals(Index.GroupKey(parent), group))
+            resource = parent;
+        return resource;
+    }
+
+    private string? TraceRoot(MapNode[] nodes, Func<string, string?> endpoint)
+    {
+        if (Options.Trace == TraceMode.Off || Selection is null)
+            return null;
+        var keys = nodes.Select(node => node.Key).ToHashSet(Ids);
+        var key = keys.Contains(Selection) ? Selection : endpoint(Selection);
+        return key is not null && keys.Contains(key) ? nodes.First(node => Ids.Equals(node.Key, key)).Key : null;
+    }
+
+    private (MapNode[] Nodes, MapEdge[] Edges, TraceResult Trace) ApplyTrace(MapNode[] nodes, MapEdge[] edges, string root)
+    {
+        var current = edges.Where(edge => !edge.Removed).ToArray();
+        var forward = current.ToLookup(edge => edge.From, Ids);
+        var backward = current.ToLookup(edge => edge.To, Ids);
+        var distance = new Dictionary<string, int>(Ids) { [root] = 0 };
+        var queue = new Queue<string>([root]);
+        var limit = Options.Depth ?? int.MaxValue;
+        while (queue.Count > 0)
+        {
+            var key = queue.Dequeue();
+            if (distance[key] >= limit)
+                continue;
+            // A dependency arrow points at what is relied on, but a data flow points at the receiver. Impact therefore
+            // follows dependencies backwards to their dependents and flows forwards to their receivers.
+            var next = Options.Trace switch
+            {
+                TraceMode.Impact => backward[key].Where(edge => !Flow(edge)).Select(edge => edge.From)
+                    .Concat(forward[key].Where(Flow).Select(edge => edge.To)),
+                TraceMode.Dependencies => forward[key].Where(edge => !Flow(edge)).Select(edge => edge.To)
+                    .Concat(backward[key].Where(Flow).Select(edge => edge.From)),
+                _ => backward[key].Select(edge => edge.From).Concat(forward[key].Select(edge => edge.To))
+            };
+            foreach (var neighbour in next)
+            {
+                if (distance.TryAdd(neighbour, distance[key] + 1))
+                    queue.Enqueue(neighbour);
+            }
+        }
+
+        static bool Flow(MapEdge edge) => edge.Links[0].Kind == ConnectionKind.DataFlow;
+        var reached = nodes.Where(node => distance.ContainsKey(node.Key)).ToArray();
+        var kept = current.Where(edge => distance.ContainsKey(edge.From) && distance.ContainsKey(edge.To)).ToArray();
+        var steps = reached.Where(node => !Ids.Equals(node.Key, root))
+            .Select(node => new TraceStep(node, distance[node.Key])).OrderBy(step => step.Distance).ThenBy(step => step.Node.Name, Ids).ToArray();
+        var groups = steps.Select(step => step.Node.Resource is { } resource ? Index.GroupKey(resource) : step.Node.Key).Distinct(Ids).Count();
+        return (reached, kept, new TraceResult(root, Options.Trace, Options.Depth, steps, groups));
+    }
+
+    // The inventory after search, exposure and column filters, in the chosen order.
+    public TopologyResource[] InventoryResources => inventory ??= SortInventory(Index.Resources.Where(Matches).Where(resource =>
+        (Options.TypeFilter is null || Ids.Equals(resource.Type, Options.TypeFilter)) &&
+        (Options.LocationFilter is null || Ids.Equals(resource.Location, Options.LocationFilter)) &&
+        (Options.SubscriptionFilter is null || Ids.Equals(resource.SubscriptionId, Options.SubscriptionFilter)) &&
+        (Options.SourceFilter is null || Index.ResourceSource(resource) == Options.SourceFilter)));
+
+    private TopologyResource[] SortInventory(IEnumerable<TopologyResource> resources)
+    {
+        IComparable Key(TopologyResource resource) => Options.Sort switch
+        {
+            InventorySort.Type => resource.Type.ToUpperInvariant(),
+            InventorySort.Group => Index.GroupTitle(Index.GroupKey(resource)).ToUpperInvariant(),
+            InventorySort.Location => resource.Location.ToUpperInvariant(),
+            InventorySort.Source => Index.ResourceSource(resource),
+            InventorySort.Exposure => -(int)Index.ExposureOf(resource),
+            InventorySort.Cost => -(Index.OwnCost(resource.Id) is null ? -1m : OwnAmount(resource.Id)),
+            _ => resource.Name.ToUpperInvariant()
+        };
+        var ordered = Options.Descending ? resources.OrderByDescending(Key) : resources.OrderBy(Key);
+        return ordered.ThenBy(resource => resource.Name, Ids).ThenBy(resource => resource.Id, Ids).ToArray();
+    }
+
+    private decimal OwnAmount(string id) => Index.Costs?.Resources.Where(cost => Ids.Equals(cost.ResourceId, id)).Sum(cost => cost.Amount) ?? 0;
+
+    public string[] TypeValues => Index.Resources.Select(resource => resource.Type).Distinct(Ids).Order(Ids).ToArray();
+    public string[] LocationValues => Index.Resources.Select(resource => resource.Location).Where(location => location.Length > 0)
+        .Distinct(Ids).Order(Ids).ToArray();
+    public string[] SourceValues => Index.Resources.Select(Index.ResourceSource).Distinct().Order(StringComparer.Ordinal).ToArray();
+
+    public IEnumerable<string[]> InventoryRows() =>
+        new[] { new[] { "Name", "Type", "Group", "Location", "Subscription", "Source", "Tags", "ID", "Exposure", "Cost", "Currency" } }
+            .Concat(InventoryResources.Select(resource =>
+            {
+                var costs = Index.Costs?.Resources.Where(cost => Ids.Equals(cost.ResourceId, resource.Id)).ToArray() ?? [];
+                return new[]
+                {
+                    resource.Name, resource.Type, Index.GroupTitle(Index.GroupKey(resource)), resource.Location,
+                    resource.SubscriptionId.Length > 0 ? Index.SubscriptionName(resource.SubscriptionId) : "",
+                    Index.ResourceSource(resource), resource.Tags?.ToString() ?? "", resource.Id,
+                    resource.External ? "" : Index.ExposureOf(resource).ToString(),
+                    costs.Length == 0 ? "" : costs.Sum(cost => cost.Amount).ToString("0.00", CultureInfo.InvariantCulture),
+                    string.Join(" ", costs.Select(cost => cost.Currency).Distinct())
+                };
+            }));
+}

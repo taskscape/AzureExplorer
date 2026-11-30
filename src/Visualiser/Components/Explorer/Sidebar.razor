@@ -1,0 +1,59 @@
+@* Views, groups and subscriptions. Counts come from the index, so the sidebar costs nothing to render again. *@
+<aside class="sidebar" aria-label="Resource group navigation">
+    <div class="sidebar-heading">Explorer</div>
+    <button class="nav-item @(Model.ScopeGroup is null && Model.ScopeResource is null && Model.View == ExplorerView.Overview ? "active" : "")" @onclick="() => Navigator.Go(ExplorerView.Overview)"><Icon Name="groups" /> Overview</button>
+    <button class="nav-item @(Model.View == ExplorerView.ResourceMap ? "active" : "")" @onclick="() => Navigator.Go(ExplorerView.ResourceMap)"><Icon Name="map" /> Resource map</button>
+    <button class="nav-item @(Model.View == ExplorerView.Inventory ? "active" : "")" @onclick="() => Navigator.Go(ExplorerView.Inventory)"><Icon Name="list" /> All resources <span class="nav-count">@Index.Resources.Length</span></button>
+    <button class="nav-item @(Model.View == ExplorerView.Changes ? "active" : "")" @onclick="ShowChanges"><Icon Name="history" /> Changes <span class="nav-count">@Index.State.History.Length</span></button>
+    <button class="nav-item @(Model.View == ExplorerView.Security ? "active" : "")" @onclick="() => Navigator.Go(ExplorerView.Security)"><Icon Name="shield" /> Security <span class="nav-count" title="High and medium findings">@Serious</span></button>
+    @if (Index.State.Documents.Length > 0)
+    {
+        <button class="nav-item @(Model.View == ExplorerView.Drift ? "active" : "")" @onclick="() => Navigator.Go(ExplorerView.Drift)"><Icon Name="file" /> Documentation drift @if (Index.State.Analysed) { <span class="nav-count" title="Documented links without Azure evidence">@Index.Drift.Unconfirmed.Length</span> }</button>
+    }
+
+    <div class="sidebar-section">@(Index.GroupBy is null ? "Resource groups" : "Tag groups") <span>@Index.GroupCount</span></div>
+    <div class="group-navigation">
+        @{ string? lastSubscription = null; }
+        @foreach (var key in Index.GroupKeys.Where(key => !Index.IsSubscriptionScope(key)))
+        {
+            var label = Index.SubscriptionLabel(key);
+            if (Index.MultipleSubscriptions && label != lastSubscription)
+            {
+                lastSubscription = label;
+                <div class="sidebar-subheading">@(label.Length > 0 ? label : "Other groups")</div>
+            }
+            var node = Index.GroupNode(key);
+            <button @key="key" class="nav-item group-item @(Same(Model.ScopeGroup, key) ? "active" : "")"
+                    title="@($"{node.Name} · {node.Subtitle}")" @onclick="() => Navigator.OpenGroup(key)">
+                <Icon Name="@node.Icon" Size="15" /><span class="nav-label">@node.Name</span><span class="nav-count">@Index.PopulatedGroups.GetValueOrDefault(key)</span>
+            </button>
+        }
+    </div>
+    @if (Index.GroupKeys.Any(Index.IsSubscriptionScope))
+    {
+        <div class="sidebar-section">@(Index.MultipleSubscriptions ? "Subscriptions" : "Subscription")</div>
+        @foreach (var key in Index.GroupKeys.Where(Index.IsSubscriptionScope))
+        {
+            <button @key="key" class="nav-item @(Same(Model.ScopeGroup, key) ? "active" : "")" title="@Index.GroupTitle(key)"
+                    @onclick="() => Navigator.OpenGroup(key)">
+                <Icon Name="groups" Size="15" /><span class="nav-label">@(Index.MultipleSubscriptions ? Index.SubscriptionLabel(key) : "Subscription scope")</span><span class="nav-count">@Index.PopulatedGroups.GetValueOrDefault(key)</span>
+            </button>
+        }
+    }
+    <div class="sidebar-foot"><Icon Name="clock" Size="15" /><div>Last capture<strong>@(Index.Snapshot?.CapturedAt.ToLocalTime().ToString("dd MMM yyyy · HH:mm:ss") ?? "Waiting for Azure")</strong></div></div>
+</aside>
+
+@code {
+    [CascadingParameter] private ExplorerModel Model { get; set; } = null!;
+    [CascadingParameter] private ExplorerNavigator Navigator { get; set; } = null!;
+    // The comparison to open with Changes: the current one, or the newest capture with a different topology.
+    [Parameter] public string? DefaultCompare { get; set; }
+
+    private TopologyIndex Index => Model.Index;
+    private int Serious => Index.Security.Findings.Count(finding => finding.Severity != FindingSeverity.Low);
+
+    private void ShowChanges() => Navigator.Go(ExplorerView.Changes,
+        extra: new Dictionary<string, object?> { ["compare"] = Model.Options.Compare ?? DefaultCompare });
+
+    private static bool Same(string? left, string? right) => StringComparer.OrdinalIgnoreCase.Equals(left, right);
+}

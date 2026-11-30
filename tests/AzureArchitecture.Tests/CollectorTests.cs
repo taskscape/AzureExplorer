@@ -133,13 +133,17 @@ public sealed class CollectorTests
         var snapshot = await replay.CaptureAsync(CancellationToken.None);
 
         var queries = replay.Requests.Where(request => request.StartsWith(
-            $"rest --method post --url {AzureCollector.ResourceGraphPath} ", StringComparison.Ordinal)).ToArray();
+            $"rest --method post --url {AzureCollector.ResourceGraphPath} ", StringComparison.Ordinal) &&
+            request.Contains("\"query\":\"resources |", StringComparison.Ordinal)).ToArray();
         Assert.Equal(3, queries.Length);
         Assert.Contains(queries, request => request.Contains("\"$skipToken\":\"offset-16\"", StringComparison.Ordinal));
         Assert.All(queries, request => Assert.Contains("\"subscriptions\":[\"11111111-1111-4111-8111-111111111111\"]", request));
         Assert.Equal([$"resource show --ids {Find(snapshot, "alert-connectivity-change").Id} --subscription 11111111-1111-4111-8111-111111111111"],
             replay.Requests.Where(request => request.StartsWith("resource show ", StringComparison.Ordinal)));
         Assert.DoesNotContain(replay.Requests, request => request.StartsWith("resource list ", StringComparison.Ordinal));
+        // Resource groups come from one Resource Graph query too.
+        Assert.DoesNotContain(replay.Requests, request => request.StartsWith("group list ", StringComparison.Ordinal));
+        Assert.Equal(7, snapshot.Groups.Length);
     }
 
     [Fact]
@@ -199,8 +203,9 @@ public sealed class CollectorTests
         Assert.False(transit.External);
         Assert.Equal("environment=shared", transit.Tags?.ToString());
         Assert.Contains(snapshot.Connections, link => link.To == transit.Id && link.Channel == "VNet peering");
-        Assert.Equal(3, replay.Requests.Count(request => request.StartsWith("rest --method post ", StringComparison.Ordinal)));
-        Assert.Single(replay.Requests, request => request == $"group list --subscription {shared}");
+        // Three inventory pages and one page of resource groups for both subscriptions.
+        Assert.Equal(4, replay.Requests.Count(request => request.StartsWith("rest --method post ", StringComparison.Ordinal)));
+        Assert.DoesNotContain(replay.Requests, request => request.StartsWith("group list ", StringComparison.Ordinal));
         Assert.DoesNotContain(snapshot.Notices, notice => notice.Contains("Shared Network", StringComparison.Ordinal));
     }
 

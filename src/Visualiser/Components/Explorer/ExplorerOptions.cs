@@ -1,0 +1,73 @@
+namespace AzureArchitecture.Visualiser.Components.Explorer;
+
+internal enum ExplorerView { Overview, ResourceMap, Inventory, Changes, Drift, Security }
+
+// Impact reaches everything that depends on a node or receives data from it. Dependencies reaches everything the
+// node depends on or receives data from. Neighbourhood follows relationships in either direction.
+internal enum TraceMode { Off, Impact, Dependencies, Neighbourhood }
+
+internal enum InventorySort { Name, Type, Group, Location, Source, Exposure, Cost }
+
+// Everything the address describes, so a view can be bookmarked, shared and retraced with Back and Forward.
+internal sealed record ExplorerOptions
+{
+    public ExplorerView View { get; init; }
+    public string? Group { get; init; }
+    public string? Resource { get; init; }
+    public string? Selection { get; init; }
+    public string Query { get; init; } = "";
+    public bool FlowOnly { get; init; }
+    public bool ShowReferences { get; init; }
+    public bool ShowDocumentation { get; init; } = true;
+    public string? GroupBy { get; init; }
+    public string? Compare { get; init; }
+    public TraceMode Trace { get; init; }
+    public int? Depth { get; init; }
+    public bool ShowChildren { get; init; }
+    public bool ExposedOnly { get; init; }
+    public string? TypeFilter { get; init; }
+    public string? LocationFilter { get; init; }
+    public string? SubscriptionFilter { get; init; }
+    public string? SourceFilter { get; init; }
+    public InventorySort Sort { get; init; }
+    public bool Descending { get; init; }
+
+    public static ExplorerView ParseView(string? value) => value?.ToLowerInvariant() switch
+    {
+        "map" => ExplorerView.ResourceMap,
+        "inventory" => ExplorerView.Inventory,
+        "changes" => ExplorerView.Changes,
+        "drift" => ExplorerView.Drift,
+        "security" => ExplorerView.Security,
+        _ => ExplorerView.Overview
+    };
+
+    public static string? ViewName(ExplorerView view) => view switch
+    {
+        ExplorerView.ResourceMap => "map",
+        ExplorerView.Inventory => "inventory",
+        ExplorerView.Changes => "changes",
+        ExplorerView.Drift => "drift",
+        ExplorerView.Security => "security",
+        _ => null
+    };
+
+    public static TraceMode ParseTrace(string? value) => value?.ToLowerInvariant() switch
+    {
+        "impact" => TraceMode.Impact,
+        "dependencies" => TraceMode.Dependencies,
+        "near" => TraceMode.Neighbourhood,
+        _ => TraceMode.Off
+    };
+
+    public static string? TraceName(TraceMode mode) => mode switch
+    {
+        TraceMode.Impact => "impact",
+        TraceMode.Dependencies => "dependencies",
+        TraceMode.Neighbourhood => "near",
+        _ => null
+    };
+
+    public static InventorySort ParseSort(string? value) =>
+        Enum.TryParse<InventorySort>(value, ignoreCase: true, out var sort) ? sort : InventorySort.Name;
+}

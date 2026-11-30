@@ -235,6 +235,59 @@ public sealed class DocumentationTests
         new(name, await File.ReadAllTextAsync(Path.Combine(FixtureFiles.Root, "Documentation", name)));
 
     [Fact]
+    public void Records_documented_arm_ids_in_captured_subscriptions_that_the_inventory_lacks()
+    {
+        const string subscription = "11111111-1111-4111-8111-111111111111";
+        const string retired = $"/subscriptions/{subscription}/resourceGroups/rg-old/providers/Microsoft.Web/sites/retired-api";
+        const string evidence = $"The retired-api app ({retired}) still receives order callbacks.";
+        var response = JsonSerializer.SerializeToElement(new
+        {
+            groups = Array.Empty<object>(),
+            resources = new[] { new { key = "x1", name = "retired-api", type = "App", group = "", armId = retired, evidence } },
+            links = Array.Empty<object>()
+        });
+
+        var result = OpenAiTopologyExtractor.ReadTopology(response, "legacy.md", evidence, [], new Dictionary<string, TopologyResource>(),
+            [subscription]);
+
+        Assert.Empty(result.Resources);
+        var missing = Assert.Single(result.MissingResources);
+        Assert.Equal(("retired-api", retired, "legacy.md"), (missing.Name, missing.ArmId, missing.Evidence.File));
+        Assert.Single(DocumentTopology.Merge([result, result]).MissingResources);
+    }
+
+    [Fact]
+    public async Task Stamps_the_documentation_folder_so_unchanged_documents_are_not_read_again()
+    {
+        using var directory = new TemporaryDirectory();
+        Assert.Null(ArchitectureDocumentReader.Stamp(Path.Combine(directory.Path, "missing")));
+        var file = Path.Combine(directory.Path, "orders.md");
+        await File.WriteAllTextAsync(file, "orders-api sends orders to sb-orders.");
+        await File.WriteAllTextAsync(Path.Combine(directory.Path, "ignored.bin"), "not documentation");
+
+        var first = ArchitectureDocumentReader.Stamp(directory.Path);
+        Assert.Equal(first, ArchitectureDocumentReader.Stamp(directory.Path));
+        await File.WriteAllTextAsync(Path.Combine(directory.Path, "ignored.exe"), "still not documentation");
+        Assert.Equal(first, ArchitectureDocumentReader.Stamp(directory.Path));
+
+        await File.AppendAllTextAsync(file, " It retries for an hour.");
+        Assert.NotEqual(first, ArchitectureDocumentReader.Stamp(directory.Path));
+    }
+
+    [Fact]
+    public void Matches_resource_names_in_documents_as_whole_words()
+    {
+        var terms = DocumentTerms.From([new ArchitectureDocument("a.md", "The orders-api (see orders.example.test) writes to `sql-orders`.")]);
+
+        Assert.True(terms.Mentions("orders-api"));
+        Assert.True(terms.Mentions("SQL-ORDERS"));
+        Assert.True(terms.Mentions("orders.example.test"));
+        Assert.True(terms.Mentions("orders"));
+        Assert.False(terms.Mentions("orders-ap"));
+        Assert.False(terms.Mentions("api-orders"));
+    }
+
+    [Fact]
     public void Ignores_invented_evidence_unresolved_endpoints_and_self_links()
     {
         const string evidence = "Bridge Server sends stock records to Orders API.";

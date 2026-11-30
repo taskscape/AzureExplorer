@@ -14,11 +14,15 @@ public sealed class LayoutTests
     [InlineData(4, 12, 4)]
     [InlineData(5, 30, 45)]
     [InlineData(6, 60, 25)]
-    public void Places_cards_apart_and_routes_every_arrow_from_its_source_to_its_target_around_other_cards(int seed, int nodeCount, int edgeCount)
+    [InlineData(7, 60, 90, 8)]
+    [InlineData(8, 45, 70, 5)]
+    [InlineData(9, 120, 160, 0, true)]
+    public void Places_cards_apart_and_routes_every_arrow_from_its_source_to_its_target_around_other_cards(int seed, int nodeCount,
+        int edgeCount, int columns = 0, bool fit = false)
     {
         var (nodes, edges) = Graph(seed, nodeCount, edgeCount);
 
-        var layout = new MapLayout(nodes, edges);
+        var layout = fit ? MapLayout.Fit(nodes, edges) : columns > 0 ? new MapLayout(nodes, edges, columns) : new MapLayout(nodes, edges);
 
         Assert.Equal(nodeCount, layout.Cards.Length);
         Assert.Equal(edges.Length, layout.Arrows.Length);
@@ -63,6 +67,34 @@ public sealed class LayoutTests
         Assert.True(top["alone-1"] > top["queue"]);
         Assert.Equal(3, layout.Columns);
         Assert.Equal(2, layout.Cards.Where(card => card.Node.Key.StartsWith("alone", StringComparison.Ordinal)).Select(card => card.Top).Distinct().Count());
+    }
+
+    [Fact]
+    public void Shares_departure_lanes_between_arrows_whose_runs_do_not_overlap()
+    {
+        // Two independent pairs in separate columns: both arrows leave the first row and can share one lane.
+        var nodes = new[] { "a", "b", "c", "d" }.Select(Node).ToArray();
+        MapEdge Link(string from, string to) => new(from, to, [new Connection(from, to, ConnectionKind.Dependency, "uses", EvidenceSource.Azure, "e")]);
+        var layout = new MapLayout(nodes, [Link("a", "c"), Link("b", "d")], 4);
+
+        var lanes = layout.Arrows.Select(arrow => Points(arrow.Path)[1].Y).Distinct().ToArray();
+        Assert.Single(lanes);
+        Assert.All(layout.Arrows, arrow => Assert.Equal(lanes[0] - 6, arrow.LabelBottom));
+        var labels = layout.Arrows.OrderBy(arrow => arrow.Left).ToArray();
+        Assert.True(labels[0].Left + labels[0].Width < labels[1].Left, "Labels on a shared lane must not overlap.");
+    }
+
+    [Fact]
+    public void Fits_a_large_chart_with_more_columns_than_the_default_without_making_it_taller()
+    {
+        var (nodes, edges) = Graph(11, 80, 110);
+
+        var fitted = MapLayout.Fit(nodes, edges);
+        var standard = new MapLayout(nodes, edges);
+
+        Assert.InRange(fitted.Columns, 3, 8);
+        Assert.True(Math.Max(fitted.Width / 2.0, fitted.Height) <= Math.Max(standard.Width / 2.0, standard.Height));
+        Assert.Equal(nodes.Length, fitted.Cards.Length);
     }
 
     [Fact]

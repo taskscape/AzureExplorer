@@ -1,0 +1,226 @@
+@* The selected node: its facts, security and cost, a trace of what depends on it, its relationships and their evidence. *@
+<aside class="inspector" aria-label="Inspector">
+    <div class="inspector-heading"><Icon Name="filter" Size="18" /><h2>Inspector</h2></div>
+    @if (Model.SelectedNode is { } selected)
+    {
+        <div class="inspection">
+            <span class="node-icon mint"><Icon Name="@selected.Icon" Size="21" /></span>
+            <h3>@selected.Name</h3>
+            <p>@selected.Subtitle</p>
+            @if (selected.Resource is { } resource)
+            {
+                <dl class="facts">
+                    <dt>@(resource.Id.StartsWith('/') ? "ARM type" : "Type")</dt><dd>@resource.Type</dd>
+                    <dt>@(resource.Group.Length == 0 ? "Scope" : "Resource group")</dt><dd>@Index.GroupTitle(resource.Group.Length == 0 ? Index.GroupKey(resource) : resource.Group)</dd>
+                    @if (Index.MultipleSubscriptions && resource.SubscriptionId.Length > 0)
+                    {
+                        <dt>Subscription</dt><dd>@Index.SubscriptionName(resource.SubscriptionId)</dd>
+                    }
+                    <dt>Source</dt><dd>@Index.ResourceSource(resource)</dd>
+                    <dt>Location</dt><dd>@(resource.Location.Length > 0 ? resource.Location : "Unavailable")</dd>
+                    @if (Index.FindAny(resource.ParentId) is { } parent)
+                    {
+                        <dt>Parent</dt><dd><button class="parent-link" @onclick="() => Navigator.OpenResource(parent.Id)">@parent.Name</button></dd>
+                    }
+                    @if (resource.Sku is not null) { <dt>SKU</dt><dd>@resource.Sku</dd> }
+                    @if (resource.Kind is not null) { <dt>Kind</dt><dd>@resource.Kind</dd> }
+                    @if (resource.Tags is not null)
+                    {
+                        @foreach (var tag in resource.Tags)
+                        {
+                            <dt class="tag-name">@tag.Key</dt><dd>@tag.Value</dd>
+                        }
+                    }
+                    @if (Index.TotalCost(resource.Id) is { } cost && Index.Costs is { } period)
+                    {
+                        <dt>Cost</dt><dd title="Actual cost from @period.From.ToString("d MMM") to @period.To.ToString("d MMM yyyy")">@cost<span class="fact-note">@(Index.ChildCount(resource.Id) > 0 ? " with children" : "") over @(period.To.DayNumber - period.From.DayNumber + 1) days</span></dd>
+                    }
+                    @switch (selected.Mark)
+                    {
+                        case NodeMark.Added:
+                            <dt>Change</dt><dd>Added since the compared capture</dd>
+                            break;
+                        case NodeMark.Changed:
+                            <dt>Change</dt><dd>@ChangeText(resource.Id)</dd>
+                            break;
+                        case NodeMark.Removed:
+                            <dt>Change</dt><dd>Removed since the compared capture</dd>
+                            break;
+                    }
+                </dl>
+                @if (resource.External && !Index.DocumentResources.ContainsKey(resource.Id))
+                {
+                    <p class="inspector-hint">Referenced by Azure. Inventory details are unavailable.</p>
+                }
+                @if (!resource.External && selected.Mark != NodeMark.Removed)
+                {
+                    var exposure = Index.ExposureOf(resource);
+                    var findings = Index.Security.Findings.Where(finding => Same(finding.ResourceId, resource.Id)).ToArray();
+                    <div class="security-facts" aria-label="Security">
+                        <div class="evidence-caption">Network exposure</div>
+                        <p><span class="exposure @exposure.ToString().ToLowerInvariant()">@Labels.Exposure(exposure)</span> @(Index.Security.ExposureReason(resource.Id) ?? "No network access setting was captured.")</p>
+                        @if (resource.Settings is { } settings)
+                        {
+                            <dl class="facts-grid setting-facts">
+                                @foreach (var setting in settings)
+                                {
+                                    <dt>@Labels.Setting(setting.Key)</dt><dd>@setting.Value</dd>
+                                }
+                            </dl>
+                        }
+                        @foreach (var finding in findings)
+                        {
+                            <p class="finding"><span class="severity @finding.Severity.ToString().ToLowerInvariant()">@finding.Severity</span> @finding.Title. @finding.Detail</p>
+                        }
+                    </div>
+                }
+            }
+            @if (Index.NodeEvidence(selected) is { } evidence)
+            {
+                <div class="evidence-caption">@evidence.File</div>
+                <p>@evidence.Quote</p>
+            }
+            @if (selected.CanOpen && (selected.Group is not null || !Same(Model.ScopeResource, selected.Resource?.Id)))
+            {
+                <button class="detail-action" @onclick="() => Open(selected)">@(selected.Group is null ? "View composition" : "Open resource group")<Icon Name="arrow" Size="15" /></button>
+            }
+            @if (Index.PortalLink(selected.Resource?.Id ?? selected.Group ?? "") is { } portal)
+            {
+                <a class="detail-action" href="@portal" target="_blank" rel="noopener noreferrer">Open in Azure portal<Icon Name="external" Size="15" /></a>
+            }
+        </div>
+
+        @if (Model.CanTrace(selected))
+        {
+            <section class="inspector-section trace-section" aria-label="Trace">
+                <div class="section-title"><h3>Trace</h3>@if (Model.Trace is { } active) { <span>@active.Reached.Length</span> }</div>
+                <div class="source-picker trace-picker" role="group" aria-label="Trace direction">
+                    @foreach (var mode in new[] { TraceMode.Impact, TraceMode.Dependencies, TraceMode.Neighbourhood })
+                    {
+                        <button aria-pressed="@(Model.Trace?.Mode == mode ? "true" : "false")" title="@TraceHint(mode)" @onclick="() => StartTrace(selected, mode)">@Labels.Trace(mode)</button>
+                    }
+                </div>
+                @if (Model.Trace is { } trace)
+                {
+                    <div class="trace-controls">
+                        <label class="select-control">Depth
+                            <select aria-label="Trace depth" @onchange="SetDepth">
+                                <option value="" selected="@(trace.Depth is null)">All</option>
+                                @foreach (var depth in new[] { 1, 2, 3, 4 })
+                                {
+                                    <option value="@depth" selected="@(trace.Depth == depth)">@depth</option>
+                                }
+                            </select>
+                        </label>
+                        <button class="toolbar-button" @onclick="ClearTrace">Clear trace</button>
+                    </div>
+                    <p class="inspector-hint">@TraceSummary(trace)</p>
+                    <ul class="trace-list">
+                        @foreach (var step in trace.Reached.Take(40))
+                        {
+                            <li><button @onclick="() => Navigator.Select(step.Node.Key)">@step.Node.Name</button><span>@StepLabel(step.Distance)</span></li>
+                        }
+                    </ul>
+                    @if (trace.Reached.Length > 40)
+                    {
+                        <p class="inspector-hint">And @(trace.Reached.Length - 40) more on the chart.</p>
+                    }
+                }
+                else
+                {
+                    <p class="inspector-hint">Show what would be affected if this changes, what it relies on, or its nearest neighbours.</p>
+                }
+            </section>
+        }
+    }
+
+    <section class="inspector-section">
+        @{ var relationships = Model.InspectedLinks; }
+        <div class="section-title"><h3>Relationships</h3><span>@relationships.Length</span></div>
+        @if (relationships.Length == 0)
+        {
+            <p class="inspector-hint">@(Model.Selection is null ? "Select a node to inspect its connections and the evidence behind them." : "No matching relationships for this selection.")</p>
+        }
+        @foreach (var link in relationships)
+        {
+            <details class="relation">
+                <summary>
+                    <span class="relation-type @Labels.RelationClass(link)">@Labels.Kind(link)</span>
+                    <span class="relation-name">@link.Channel</span>
+                    <span class="relation-direction">@Index.Find(link.From)?.Name <Icon Name="arrow" Size="12" /> @Index.Find(link.To)?.Name</span>
+                </summary>
+                <div class="relation-body">
+                    <div class="evidence-caption">@(link.Document ?? (link.Kind == ConnectionKind.Access ? "Azure role assignment" : "Azure configuration"))</div>
+                    <p>@link.Evidence</p>
+                    <div class="relation-actions"><button @onclick="() => Navigator.OpenResource(link.From)">Source <Icon Name="open" Size="12" /></button><button @onclick="() => Navigator.OpenResource(link.To)">Target <Icon Name="open" Size="12" /></button></div>
+                </div>
+            </details>
+        }
+    </section>
+
+    <section class="inspector-section sources">
+        <div class="section-title"><h3>Documentation</h3><span>@Index.State.Documents.Length</span></div>
+        <p class="inspector-hint">@DocumentationStatus</p>
+        @if (Index.State.Documents.Length == 0)
+        {
+            <code class="documentation-path">@DocumentationPath</code>
+        }
+        else
+        {
+            <ul class="doc-list">
+                @foreach (var doc in Index.State.Documents) { <li><Icon Name="file" Size="14" /><span>@doc</span></li> }
+            </ul>
+        }
+    </section>
+</aside>
+
+@code {
+    [CascadingParameter] private ExplorerModel Model { get; set; } = null!;
+    [CascadingParameter] private ExplorerNavigator Navigator { get; set; } = null!;
+    [Parameter, EditorRequired] public string DocumentationStatus { get; set; } = "";
+    [Parameter, EditorRequired] public string DocumentationPath { get; set; } = "";
+
+    private TopologyIndex Index => Model.Index;
+
+    private void Open(MapNode node)
+    {
+        if (node.Group is not null)
+            Navigator.OpenGroup(node.Group);
+        else if (node.Resource is { } resource)
+            Navigator.OpenResource(resource.Id);
+    }
+
+    private void StartTrace(MapNode node, TraceMode mode) =>
+        Navigator.Trace(node.Key, mode, node.Group is not null, mode == TraceMode.Neighbourhood ? 1 : null);
+
+    private void SetDepth(ChangeEventArgs args) =>
+        Navigator.Set("depth", int.TryParse(args.Value as string, out var depth) ? depth : null);
+
+    private void ClearTrace() => Navigator.Navigate(new Dictionary<string, object?> { ["trace"] = null, ["depth"] = null });
+
+    private string ChangeText(string id) => Index.Diff?.Changed.FirstOrDefault(change => Same(change.After.Id, id)) is { } change
+        ? Labels.ChangeText(change) : "Changed since the compared capture";
+
+    private static string TraceHint(TraceMode mode) => mode switch
+    {
+        TraceMode.Impact => "Everything that depends on this or receives data from it, directly or through others",
+        TraceMode.Dependencies => "Everything this depends on or receives data from, directly or through others",
+        _ => "Everything connected to this, in either direction"
+    };
+
+    private static string TraceSummary(TraceResult trace)
+    {
+        var count = trace.Reached.Length;
+        var subject = $"{count} {(count == 1 ? "node" : "nodes")} in {trace.Groups} {(trace.Groups == 1 ? "group" : "groups")}";
+        return trace.Mode switch
+        {
+            TraceMode.Impact => count == 0 ? "Nothing on this chart depends on it or receives its data." : $"{subject} depend on it or receive its data.",
+            TraceMode.Dependencies => count == 0 ? "It relies on nothing on this chart." : $"It depends on or receives data from {subject}.",
+            _ => count == 0 ? "Nothing on this chart is connected to it." : $"{subject} are connected to it."
+        };
+    }
+
+    private static string StepLabel(int distance) => distance == 1 ? "direct" : $"{distance} steps";
+
+    private static bool Same(string? left, string? right) => StringComparer.OrdinalIgnoreCase.Equals(left, right);
+}

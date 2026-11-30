@@ -1,0 +1,68 @@
+@* Exposure and settings findings, from the captured configuration only. *@
+@{ var review = Index.Security; }
+<div class="changes security">
+    @if (Index.Snapshot is null)
+    {
+        <div class="empty-map"><Icon Name="shield" Size="28" /><h2>Waiting for the first snapshot</h2></div>
+    }
+    else
+    {
+        <div class="change-summary" aria-label="Exposure summary">
+            <span class="chip removed">@review.Count(Exposure.Public) public</span>
+            <span class="chip changed">@review.Count(Exposure.Restricted) restricted</span>
+            <span class="chip added">@review.Count(Exposure.Private) private</span>
+            <span class="chip">@(Index.Snapshot.Resources.Count(resource => !resource.External) - review.Count(Exposure.Public) - review.Count(Exposure.Restricted) - review.Count(Exposure.Private)) not determined</span>
+        </div>
+        <p class="inspector-hint">Exposure comes from captured network settings, public IP addresses and internet entry points. Resources without a captured setting are not determined, and IP rules, service endpoints and application-level controls are not evaluated.</p>
+
+        <h3 class="changes-heading">Findings</h3>
+        @if (review.Findings.Length == 0)
+        {
+            <p class="inspector-hint">No findings in the captured settings.</p>
+        }
+        else
+        {
+            <table class="inventory-table changes-table" aria-label="Security findings">
+                <tbody>
+                @foreach (var finding in review.Findings)
+                {
+                    var resource = Index.Find(finding.ResourceId);
+                    <tr>
+                        <td><span class="severity @finding.Severity.ToString().ToLowerInvariant()">@finding.Severity</span></td>
+                        <td>@if (resource is not null) { <button @onclick="() => Navigator.OpenResource(resource.Id)"><Icon Name="@ResourceIcon.For(resource.Type)" /> @resource.Name</button> }</td>
+                        <td><strong>@finding.Title</strong><div class="tag-cell">@finding.Detail</div></td>
+                    </tr>
+                }
+                </tbody>
+            </table>
+        }
+
+        var exposed = Index.Resources.Where(resource => !resource.External && review.ExposureOf(resource.Id) is Exposure.Public or Exposure.Restricted)
+               .OrderByDescending(resource => review.ExposureOf(resource.Id)).ThenBy(resource => resource.Name, StringComparer.OrdinalIgnoreCase).ToArray();
+        @if (exposed.Length > 0)
+        {
+            <h3 class="changes-heading">Reachable from public networks</h3>
+            <table class="inventory-table changes-table" aria-label="Reachable resources">
+                <tbody>
+                @foreach (var resource in exposed)
+                {
+                    var exposure = review.ExposureOf(resource.Id);
+                    <tr>
+                        <td><button @onclick="() => Navigator.OpenResource(resource.Id)"><Icon Name="@ResourceIcon.For(resource.Type)" /> @resource.Name</button></td>
+                        <td><span class="exposure @exposure.ToString().ToLowerInvariant()">@Labels.Exposure(exposure)</span></td>
+                        <td class="tag-cell">@review.ExposureReason(resource.Id)</td>
+                        <td>@Index.GroupTitle(Index.GroupKey(resource))</td>
+                    </tr>
+                }
+                </tbody>
+            </table>
+        }
+    }
+</div>
+
+@code {
+    [CascadingParameter] private ExplorerModel Model { get; set; } = null!;
+    [CascadingParameter] private ExplorerNavigator Navigator { get; set; } = null!;
+
+    private TopologyIndex Index => Model.Index;
+}

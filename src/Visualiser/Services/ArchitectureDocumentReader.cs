@@ -22,11 +22,7 @@ internal static class ArchitectureDocumentReader
 
         var documents = new List<ArchitectureDocument>();
         var skipped = 0;
-        var files = Directory.EnumerateFiles(directory, "*", new EnumerationOptions
-        {
-            RecurseSubdirectories = true,
-            AttributesToSkip = FileAttributes.ReparsePoint | FileAttributes.Hidden
-        }).Where(path => Extensions.Contains(Path.GetExtension(path))).Order(StringComparer.OrdinalIgnoreCase);
+        var files = Supported(directory);
 
         foreach (var path in files)
         {
@@ -54,6 +50,26 @@ internal static class ArchitectureDocumentReader
 
         return (documents.ToArray(), skipped == 0 ? null : $"{skipped} document(s) skipped. Check format, access and size.");
     }
+
+    // Identifies the supported files by path, size and last write, so unchanged documentation is not read again.
+    public static string? Stamp(string directory)
+    {
+        if (!Directory.Exists(directory))
+            return null;
+        var stamp = new System.Text.StringBuilder();
+        foreach (var path in Supported(directory))
+        {
+            var file = new FileInfo(path);
+            stamp.Append(path).Append('|').Append(file.Length).Append('|').Append(file.LastWriteTimeUtc.Ticks).Append('\n');
+        }
+        return Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(stamp.ToString())));
+    }
+
+    private static IEnumerable<string> Supported(string directory) => Directory.EnumerateFiles(directory, "*", new EnumerationOptions
+    {
+        RecurseSubdirectories = true,
+        AttributesToSkip = FileAttributes.ReparsePoint | FileAttributes.Hidden
+    }).Where(path => Extensions.Contains(Path.GetExtension(path))).Order(StringComparer.OrdinalIgnoreCase);
 
     private static string ReadWord(string path)
     {

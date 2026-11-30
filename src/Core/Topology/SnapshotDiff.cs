@@ -1,6 +1,20 @@
 namespace AzureArchitecture.Topology;
 
-public sealed record ResourceChange(TopologyResource Before, TopologyResource After, string[] Fields);
+public sealed record SettingChange(string Name, string? Before, string? After);
+
+public sealed record ResourceChange(TopologyResource Before, TopologyResource After, string[] Fields)
+{
+    // Each captured setting whose value was added, removed or changed.
+    public SettingChange[] SettingChanges => (Before.Settings?.Keys ?? []).Concat(After.Settings?.Keys ?? [])
+        .Distinct(StringComparer.OrdinalIgnoreCase).Order(StringComparer.OrdinalIgnoreCase)
+        .Select(name => new SettingChange(name, Before.Settings?.GetValueOrDefault(name), After.Settings?.GetValueOrDefault(name)))
+        .Where(change => !string.Equals(change.Before, change.After, StringComparison.Ordinal)).ToArray();
+}
+
+public sealed record ChangeSummary(int Added, int Removed, int Changed, int AddedLinks, int RemovedLinks)
+{
+    public bool IsEmpty => Added + Removed + Changed + AddedLinks + RemovedLinks == 0;
+}
 
 // Compares two Azure captures. Referenced resources outside the inventory are ignored because they
 // appear and disappear with the links that mention them.
@@ -10,7 +24,9 @@ public sealed record SnapshotDiff(
 {
     private static readonly StringComparer Ids = StringComparer.OrdinalIgnoreCase;
 
-    public bool IsEmpty => Added.Length + Removed.Length + Changed.Length + AddedLinks.Length + RemovedLinks.Length == 0;
+    public bool IsEmpty => Summary.IsEmpty;
+
+    public ChangeSummary Summary => new(Added.Length, Removed.Length, Changed.Length, AddedLinks.Length, RemovedLinks.Length);
 
     public static SnapshotDiff Compare(AzureSnapshot baseline, AzureSnapshot current)
     {
@@ -44,6 +60,8 @@ public sealed record SnapshotDiff(
             fields.Add("Kind");
         if (!Equals(before.Tags, after.Tags))
             fields.Add("Tags");
+        if (!Equals(before.Settings, after.Settings))
+            fields.Add("Settings");
         return fields.ToArray();
     }
 

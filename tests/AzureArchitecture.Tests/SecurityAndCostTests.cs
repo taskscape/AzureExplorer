@@ -1,0 +1,179 @@
+using AzureArchitecture.Collector;
+using AzureArchitecture.Tests.Simulation;
+using AzureArchitecture.Topology;
+
+namespace AzureArchitecture.Tests;
+
+public sealed class SecurityAndCostTests
+{
+    [Fact]
+    public async Task Captures_curated_network_and_security_settings_without_application_settings()
+    {
+        var snapshot = await new AzureCliReplay().CaptureAsync(CancellationToken.None);
+
+        Assert.Equal("httpsOnly=true, publicNetworkAccess=Enabled", Find(snapshot, "order-routing-api").Settings?.ToString());
+        Assert.Equal("allowBlobPublicAccess=false, minimumTlsVersion=TLS1_2, networkDefaultAction=Deny, publicNetworkAccess=Enabled",
+            Find(snapshot, "stnorthstarevidence").Settings?.ToString());
+        Assert.Equal("externalIngress=false", Find(snapshot, "fulfillment-worker").Settings?.ToString());
+        Assert.Equal("localAuthentication=Enabled, minimumTlsVersion=1.0, publicNetworkAccess=Enabled",
+            Find(snapshot, "eh-northstar-telemetry").Settings?.ToString());
+        Assert.Null(Find(snapshot, "asp-northstar-commerce").Settings);
+        Assert.DoesNotContain(snapshot.Resources, resource => resource.Settings?.ToString().Contains("TEST_IGNORED") == true);
+    }
+
+    [Fact]
+    public async Task Classifies_exposure_from_explicit_settings_and_lists_weak_settings_and_privileged_access()
+    {
+        var snapshot = await new AzureCliReplay().CaptureAsync(CancellationToken.None);
+        var api = Find(snapshot, "order-routing-api");
+        var identity = Find(snapshot, "id-northstar-commerce");
+        var storage = Find(snapshot, "stnorthstarevidence");
+        var resources = snapshot.Resources.Select(resource => resource.Id == api.Id
+            ? resource with { Settings = new SettingSet([new("httpsOnly", "false"), new("publicNetworkAccess", "Enabled")]) } : resource).ToArray();
+        var connections = snapshot.Connections.Append(new Connection(identity.Id, storage.Id, ConnectionKind.Access, "Owner",
+            EvidenceSource.Azure, "Microsoft.Authorization/roleAssignments/owner")).ToArray();
+
+        var review = SecurityReview.Analyse(resources, connections);
+
+        Assert.Equal(Exposure.Public, review.ExposureOf(api.Id));
+        Assert.Equal(Exposure.Restricted, review.ExposureOf(storage.Id));
+        Assert.Equal(Exposure.Private, review.ExposureOf(Find(snapshot, "sql-northstar-fulfillment").Id));
+        Assert.Equal(Exposure.Private, review.ExposureOf(Find(snapshot, "fulfillment-worker").Id));
+        Assert.Equal(Exposure.Public, review.ExposureOf(Find(snapshot, "northstar-storefront").Id));
+        Assert.Equal(Exposure.Unknown, review.ExposureOf(Find(snapshot, "asp-northstar-commerce").Id));
+        Assert.Equal("Public network access is enabled for all networks", review.ExposureReason(api.Id));
+
+        string[] Titles(string name) => review.Findings.Where(finding => finding.ResourceId == Find(snapshot, name).Id)
+            .Select(finding => $"{finding.Severity}: {finding.Title}").ToArray();
+        Assert.Equal(["High: Accepts plain HTTP", "Medium: Reachable from the internet"], Titles("order-routing-api"));
+        Assert.Equal(["High: Allows TLS below 1.2", "Medium: Reachable from the internet", "Low: Key-based access enabled"],
+            Titles("eh-northstar-telemetry"));
+        Assert.Equal(["Low: Internet entry point"], Titles("northstar-storefront"));
+        Assert.Equal("Its managed identity holds Owner on stnorthstarevidence.",
+            Assert.Single(review.Findings, finding => finding.Title == "Privileged role assignment").Detail);
+        Assert.Equal(FindingSeverity.High, review.Findings[0].Severity);
+    }
+
+    [Fact]
+    public async Task Collects_thirty_days_of_cost_per_resource_across_pages_in_inventory_casing()
+    {
+        var replay = new AzureCliReplay { Options = new() { Costs = true } };
+        var snapshot = await replay.CaptureAsync(CancellationToken.None);
+
+        var costs = Assert.IsType<CostSummary>(snapshot.Costs);
+        Assert.Equal(29, costs.To.DayNumber - costs.From.DayNumber);
+        Assert.Equal(DateOnly.FromDateTime(DateTime.UtcNow).AddDays(-1), costs.To);
+        Assert.Equal(new ResourceCost(Find(snapshot, "order-routing-api").Id, 43.25m, "EUR"),
+            Assert.Single(costs.Resources, cost => cost.ResourceId.EndsWith("/order-routing-api", StringComparison.Ordinal)));
+        Assert.Contains(costs.Resources, cost => cost.ResourceId.EndsWith("/sites/retired-api", StringComparison.Ordinal) && cost.Amount == 1.1m);
+        Assert.Equal(7, costs.Resources.Length);
+        Assert.Equal(522.4m, costs.Resources.Sum(cost => cost.Amount));
+        Assert.Contains(replay.Requests, request => request.Contains("$skiptoken=cost-two", StringComparison.Ordinal));
+        Assert.True(snapshot.IsValid());
+        Assert.Null((await new AzureCliReplay().CaptureAsync(CancellationToken.None)).Costs);
+    }
+
+    [Fact]
+    public async Task Reports_a_notice_and_keeps_the_capture_when_cost_data_is_refused()
+    {
+        var snapshot = await new AzureCliReplay { CostsAvailable = false, Options = new() { Costs = true } }.CaptureAsync(CancellationToken.None);
+
+        Assert.Empty(snapshot.Costs!.Resources);
+        Assert.Contains("Cost data unavailable. Cost Management Reader access is required.", snapshot.Notices);
+        Assert.Equal(58, snapshot.Resources.Length);
+    }
+
+    [Fact]
+    public async Task Captures_every_enabled_subscription_below_a_management_group()
+    {
+        var replay = new AzureCliReplay { Options = new() { ManagementGroup = AzureCliReplay.ManagementGroup } };
+        var snapshot = await replay.CaptureAsync(CancellationToken.None);
+
+        Assert.Equal(["11111111-1111-4111-8111-111111111111", "22222222-2222-4222-8222-222222222222"], snapshot.SubscriptionIds);
+        Assert.Equal("77777777-7777-4777-8777-777777777777", snapshot.Subscriptions[1].TenantId);
+        Assert.Equal(8, snapshot.Groups.Length);
+        Assert.False(Find(snapshot, "shared-transit-vnet").External);
+        Assert.Contains(replay.Requests, request => request.Contains("\"managementGroups\":[\"mg-northstar\"],\"query\":\"resources |",
+            StringComparison.Ordinal));
+
+        var narrowed = await new AzureCliReplay
+        {
+            Options = new() { ManagementGroup = AzureCliReplay.ManagementGroup, Subscriptions = ["Northstar Shared Network | Simulated Azure"] }
+        }.CaptureAsync(CancellationToken.None);
+        Assert.Equal(["22222222-2222-4222-8222-222222222222"], narrowed.SubscriptionIds);
+
+        var unknown = new AzureCliReplay { Options = new() { ManagementGroup = "mg-unknown" } };
+        await Assert.ThrowsAsync<InvalidOperationException>(() => unknown.CaptureAsync(CancellationToken.None));
+    }
+
+    [Fact]
+    public async Task Lists_resource_groups_per_subscription_when_resource_graph_is_unavailable()
+    {
+        var replay = new AzureCliReplay { ResourceGraphAvailable = false };
+        var snapshot = await replay.CaptureAsync(CancellationToken.None);
+
+        Assert.Equal((await new AzureCliReplay().CaptureAsync(CancellationToken.None)).Groups, snapshot.Groups);
+        Assert.Single(replay.Requests, request => request == "group list --subscription 11111111-1111-4111-8111-111111111111");
+    }
+
+    private static TopologyResource Find(AzureSnapshot snapshot, string name) =>
+        Assert.Single(snapshot.Resources, resource => resource.Name == name);
+}
+
+public sealed class TransportTests
+{
+    [Fact]
+    public async Task Reads_the_same_snapshot_over_https_with_one_token_and_no_azure_cli_process_per_request()
+    {
+        var expected = await new AzureCliReplay { Options = new() { Costs = true } }.CaptureAsync(CancellationToken.None);
+        var http = new ArmHttpReplay(new AzureCliReplay());
+        using var transport = http.CreateTransport();
+
+        var snapshot = await new AzureCollector(transport.ReadAsync, 6, new() { Costs = true }).CollectAsync(CancellationToken.None);
+
+        Assert.Equal(expected.Subscriptions, snapshot.Subscriptions);
+        Assert.Equal(expected.Groups, snapshot.Groups);
+        Assert.Equal(expected.Resources, snapshot.Resources);
+        Assert.Equal(expected.Connections, snapshot.Connections);
+        Assert.Equal(expected.Notices, snapshot.Notices);
+        Assert.Equal(expected.Costs!.Resources, snapshot.Costs!.Resources);
+        Assert.Equal(["account list", "cloud show",
+            "account get-access-token --resource https://management.core.windows.net/ --tenant 77777777-7777-4777-8777-777777777777"],
+            http.CliRequests);
+        Assert.True(http.Requests.Count > 20);
+    }
+
+    [Fact]
+    public async Task Reads_resources_individually_over_https_when_resource_graph_is_unavailable()
+    {
+        var expected = await new AzureCliReplay { ResourceGraphAvailable = false }.CaptureAsync(CancellationToken.None);
+        var http = new ArmHttpReplay(new AzureCliReplay { ResourceGraphAvailable = false });
+        using var transport = http.CreateTransport();
+
+        var snapshot = await new AzureCollector(transport.ReadAsync, 6).CollectAsync(CancellationToken.None);
+
+        Assert.Equal(expected.Resources, snapshot.Resources);
+        Assert.Equal(expected.Connections, snapshot.Connections);
+        Assert.Contains(http.Requests, request => request.StartsWith("GET /subscriptions/11111111-1111-4111-8111-111111111111/resources?",
+            StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public async Task Retries_throttled_requests_and_refuses_to_send_a_token_to_another_host()
+    {
+        var http = new ArmHttpReplay(new AzureCliReplay());
+        http.Failures.Enqueue(System.Net.HttpStatusCode.TooManyRequests);
+        http.Failures.Enqueue(System.Net.HttpStatusCode.ServiceUnavailable);
+        using var transport = http.CreateTransport();
+        await transport.ReadAsync(CancellationToken.None, "account", "list");
+        const string subscription = "11111111-1111-4111-8111-111111111111";
+
+        var groups = await transport.ReadAsync(CancellationToken.None, "group", "list", "--subscription", subscription);
+
+        Assert.Equal(7, groups.GetArrayLength());
+        Assert.Equal(3, http.Requests.Count);
+        await Assert.ThrowsAsync<InvalidOperationException>(() => transport.ReadAsync(CancellationToken.None,
+            "rest", "--method", "get", "--url", "https://example.invalid/subscriptions", "--subscription", subscription));
+        Assert.Equal(3, http.Requests.Count);
+    }
+}

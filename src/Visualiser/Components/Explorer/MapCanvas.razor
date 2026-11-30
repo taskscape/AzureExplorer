@@ -1,0 +1,187 @@
+@implements IAsyncDisposable
+@inject IJSRuntime Js
+
+@{ var chart = Model.Layout; }
+<div class="graph-scroll" role="region" tabindex="0" aria-label="Directed relationship chart" @ref="scroller">
+    @if (chart.Cards.Length == 0)
+    {
+        @if (Model.ScopeGroup is not null && Index.DocumentGroups.ContainsKey(Model.ScopeGroup) && !Index.PopulatedGroups.ContainsKey(Model.ScopeGroup))
+        {
+            <div class="empty-map"><Icon Name="groups" Size="28" /><h2>No documented resources in this group</h2></div>
+        }
+        else
+        {
+            <div class="empty-map"><Icon Name="search" Size="28" /><h2>No matching resources</h2><p>Change the search or select a different resource group.</p></div>
+        }
+    }
+    else
+    {
+        <div class="graph-space" style="width:@(MapLayout.Number(chart.Width * zoom))px;height:@(MapLayout.Number(chart.Height * zoom))px;">
+            <div class="graph-layer" style="width:@(chart.Width)px;height:@(chart.Height)px;transform:scale(@MapLayout.Number(zoom));">
+                <svg class="graph-edges" width="@chart.Width" height="@chart.Height" aria-hidden="true">
+                    <defs>
+                        @foreach (var style in new[] { "dependency", "reference", "flow", "documented", "access", "removed" })
+                        {
+                            <marker id="@($"arrow-{style}")" class="@style" orient="auto" markerWidth="7" markerHeight="7" refX="5" refY="3">
+                                <path d="M0,0 L6,3 L0,6" />
+                            </marker>
+                        }
+                    </defs>
+                    @foreach (var arrow in chart.Arrows)
+                    {
+                        var edge = arrow.Edge;
+                        <path class="edge @edge.Style @(Emphasized(edge) ? "emphasized" : "")" d="@arrow.Path"
+                              marker-end="@($"url(#arrow-{edge.Style})")"><title>@string.Join(", ", arrow.Labels)</title></path>
+                    }
+                </svg>
+                @foreach (var arrow in chart.Arrows)
+                {
+                    var edge = arrow.Edge;
+                    <div class="edge-label @edge.Style @(Emphasized(edge) ? "emphasized" : "")"
+                         role="group" aria-label="@($"{Labels.Kind(edge.Links[0], edge.Removed)} from {Name(edge.From)} to {Name(edge.To)}")"
+                         style="left:@(arrow.Left)px;top:@(arrow.LabelBottom)px;width:@(arrow.Width)px;">
+                        @foreach (var label in arrow.Labels)
+                        {
+                            <span>@label</span>
+                        }
+                    </div>
+                }
+                @foreach (var card in chart.Cards)
+                {
+                    var node = card.Node;
+                    <div @key="node.Key" class="map-node @(Same(Model.Selection, node.Key) ? "selected" : "") @Mark(node) @(node.Exposed ? "exposed" : "") @(Same(Model.Trace?.Root, node.Key) ? "trace-root" : "")"
+                         style="left:@(card.Left)px;top:@(card.Top)px;width:@(MapLayout.CardWidth)px;height:@(card.Height)px;">
+                        <button class="node-select" title="@node.Name" aria-pressed="@Same(Model.Selection, node.Key)" @onclick="() => Navigator.Select(node.Key)">
+                            <span class="node-icon @(node.Resource is null ? "mint" : ResourceIcon.For(node.Resource.Type))"><Icon Name="@node.Icon" Size="18" /></span>
+                            <span class="node-copy"><strong>@node.Name</strong><small>@node.Subtitle</small></span>
+                            <span class="node-foot"><span>@node.Badge</span><span>@node.Footer</span></span>
+                        </button>
+                        @if (node.Exposed)
+                        {
+                            <span class="node-flag" title="Reachable from the internet">Public</span>
+                        }
+                        @if (node.CanOpen && (node.Group is not null || !Same(Model.ScopeResource, node.Resource?.Id)))
+                        {
+                            <button class="node-open" aria-label="@($"Open {node.Name}")" title="Drill into composition" @onclick="() => Open(node)"><Icon Name="open" Size="14" /></button>
+                        }
+                    </div>
+                }
+            </div>
+        </div>
+    }
+</div>
+<div class="map-footer">
+    <div class="legend">
+        <span><i class="legend-line dependency"></i>Azure dependency</span>
+        <span><i class="legend-line flow"></i>Azure data path</span>
+        <span><i class="legend-line access"></i>Identity access</span>
+        @if (Model.Options.ShowReferences)
+        {
+            <span><i class="legend-line reference"></i>ARM reference</span>
+        }
+        @if (Index.ShowDocumentation && Index.State.Documents.Length > 0)
+        {
+            <span><i class="legend-line documented"></i>Documented link</span>
+        }
+        @if (Index.Security.Count(Exposure.Public) > 0)
+        {
+            <span><i class="legend-flag">Public</i>Internet-reachable</span>
+        }
+        @if (Index.Baseline is { } baseline)
+        {
+            var since = baseline.CapturedAt.ToLocalTime().ToString("dd MMM HH:mm");
+            <span><i class="legend-new"></i>New since @since</span>
+            <span><i class="legend-new changed"></i>Changed</span>
+            <span><i class="legend-new removed"></i>Removed</span>
+        }
+    </div>
+    <div class="zoom" aria-label="Chart zoom">
+        <button aria-label="Zoom out" @onclick="() => SetZoom(zoom - .15)"><Icon Name="minus" Size="15" /></button>
+        <span>@($"{zoom:P0}")</span>
+        <button aria-label="Zoom in" @onclick="() => SetZoom(zoom + .15)"><Icon Name="plus" Size="15" /></button>
+        <button aria-label="Fit to screen" title="Fit the chart to the window" @onclick="FitAsync"><Icon Name="expand" Size="15" /></button>
+        <button aria-label="Reset zoom" title="Actual size" @onclick="() => SetZoom(1)"><Icon Name="fit" Size="15" /></button>
+    </div>
+</div>
+
+@code {
+    private const double MinZoom = .1, MaxZoom = 1.8;
+    private ElementReference scroller;
+    private DotNetObjectReference<MapCanvas>? reference;
+    private double zoom = 1;
+
+    [CascadingParameter] private ExplorerModel Model { get; set; } = null!;
+    [CascadingParameter] private ExplorerNavigator Navigator { get; set; } = null!;
+
+    private TopologyIndex Index => Model.Index;
+
+    protected override async Task OnAfterRenderAsync(bool firstRender)
+    {
+        if (!firstRender)
+            return;
+        reference = DotNetObjectReference.Create(this);
+        try
+        {
+            await Js.InvokeVoidAsync("azureTopology.attachCanvas", scroller, reference);
+        }
+        catch (JSDisconnectedException)
+        {
+        }
+    }
+
+    // Ctrl and the mouse wheel zoom around the pointer. The browser keeps the point under the pointer in place.
+    [JSInvokable]
+    public double WheelZoom(double steps)
+    {
+        SetZoom(zoom * Math.Pow(1.1, -steps));
+        return zoom;
+    }
+
+    private void SetZoom(double value)
+    {
+        zoom = Math.Round(Math.Clamp(value, MinZoom, MaxZoom), 3);
+        StateHasChanged();
+    }
+
+    private async Task FitAsync()
+    {
+        var chart = Model.Layout;
+        var size = await Js.InvokeAsync<double[]>("azureTopology.viewport", scroller);
+        if (size is [> 0 and var width, > 0 and var height] && chart.Width > 0 && chart.Height > 0)
+            SetZoom(Math.Min(1, Math.Min((width - 8) / chart.Width, (height - 8) / chart.Height)));
+    }
+
+    private void Open(MapNode node)
+    {
+        if (node.Group is not null)
+            Navigator.OpenGroup(node.Group);
+        else if (node.Resource is { } resource)
+            Navigator.OpenResource(resource.Id);
+    }
+
+    private bool Emphasized(MapEdge edge) => Same(Model.Selection, edge.From) || Same(Model.Selection, edge.To);
+
+    private string Name(string key) => Index.FindAny(key)?.Name ?? Index.GroupTitle(key);
+
+    private static string Mark(MapNode node) => node.Mark switch
+    {
+        NodeMark.Added => "added",
+        NodeMark.Changed => "changed",
+        NodeMark.Removed => "removed",
+        _ => ""
+    };
+
+    private static bool Same(string? left, string? right) => StringComparer.OrdinalIgnoreCase.Equals(left, right);
+
+    public async ValueTask DisposeAsync()
+    {
+        try
+        {
+            await Js.InvokeVoidAsync("azureTopology.detachCanvas", scroller);
+        }
+        catch (Exception error) when (error is JSDisconnectedException or TaskCanceledException or ObjectDisposedException)
+        {
+        }
+        reference?.Dispose();
+    }
+}

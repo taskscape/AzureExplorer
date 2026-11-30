@@ -32,9 +32,59 @@ public sealed class SnapshotHistoryTests
         Assert.Equal(snapshot.Resources, upgraded.Resources);
         Assert.Equal(snapshot.Connections, upgraded.Connections);
 
-        legacy["version"] = 3;
+        legacy["version"] = 4;
         await File.WriteAllTextAsync(path, legacy.ToJsonString());
         await Assert.ThrowsAsync<InvalidDataException>(() => SnapshotFile.ReadAsync(path, CancellationToken.None));
+    }
+
+    [Fact]
+    public async Task Upgrades_a_version_two_capture_and_round_trips_settings_and_costs()
+    {
+        using var directory = new TemporaryDirectory();
+        var snapshot = await new AzureCliReplay { Options = new() { Costs = true } }.CaptureAsync(CancellationToken.None);
+        var path = Path.Combine(directory.Path, "snapshot.json");
+        await SnapshotFile.PublishAsync(path, snapshot, CancellationToken.None);
+
+        var loaded = await SnapshotFile.ReadAsync(path, CancellationToken.None);
+        Assert.Equal(snapshot.Resources, loaded.Resources);
+        Assert.Equal(snapshot.Costs!.Resources, loaded.Costs!.Resources);
+        Assert.Equal((snapshot.Costs.From, snapshot.Costs.To), (loaded.Costs.From, loaded.Costs.To));
+
+        var previous = JsonSerializer.SerializeToNode(snapshot, AzureSnapshot.Json)!.AsObject();
+        previous["version"] = 2;
+        previous.Remove("costs");
+        foreach (var resource in previous["resources"]!.AsArray())
+            resource!.AsObject().Remove("settings");
+        await File.WriteAllTextAsync(path, previous.ToJsonString());
+
+        var upgraded = await SnapshotFile.ReadAsync(path, CancellationToken.None);
+        Assert.Equal(AzureSnapshot.CurrentVersion, upgraded.Version);
+        Assert.Null(upgraded.Costs);
+        Assert.All(upgraded.Resources, resource => Assert.Null(resource.Settings));
+        Assert.Equal(snapshot.Connections, upgraded.Connections);
+    }
+
+    [Fact]
+    public async Task Reports_setting_changes_and_ignores_cost_changes_in_the_topology_fingerprint()
+    {
+        var before = await new AzureCliReplay().CaptureAsync(CancellationToken.None);
+        var sql = Assert.Single(before.Resources, resource => resource.Name == "sql-northstar-fulfillment");
+        var after = before with
+        {
+            Resources = before.Resources.Select(resource => resource.Id == sql.Id
+                ? resource with { Settings = new SettingSet([new("publicNetworkAccess", "Enabled"), new("minimumTlsVersion", "1.2")]) }
+                : resource).ToArray()
+        };
+
+        var change = Assert.Single(SnapshotDiff.Compare(before, after).Changed);
+        Assert.Equal(["Settings"], change.Fields);
+        Assert.Equal([new SettingChange("publicNetworkAccess", "Disabled", "Enabled")], change.SettingChanges);
+        Assert.Equal(new ChangeSummary(0, 0, 1, 0, 0), SnapshotDiff.Compare(before, after).Summary);
+        Assert.NotEqual(SnapshotHistory.Fingerprint(before), SnapshotHistory.Fingerprint(after));
+        Assert.Equal(SnapshotHistory.Fingerprint(before), SnapshotHistory.Fingerprint(before with
+        {
+            Costs = new CostSummary(new DateOnly(2026, 11, 1), new DateOnly(2026, 11, 29), [new ResourceCost(sql.Id, 12m, "EUR")])
+        }));
     }
 
     [Fact]

@@ -21,15 +21,23 @@ internal static class VisualiserApplication
         builder.Services.AddRazorComponents().AddInteractiveServerComponents();
         builder.Services.AddHttpClient<OpenAiTopologyExtractor>(client => client.Timeout = TimeSpan.FromSeconds(80))
             .ConfigurePrimaryHttpMessageHandler(() => new HttpClientHandler { AllowAutoRedirect = false });
-        builder.Services.AddSingleton<CaptureAzureSnapshot>(_ =>
+        // Refresh Azure reads Resource Manager over HTTPS by default. Architecture:Transport=cli starts Azure CLI per request.
+        builder.Services.AddSingleton(_ => new AzureRestTransport());
+        builder.Services.AddSingleton<CaptureAzureSnapshot>(services =>
         {
+            var costDays = Math.Clamp(builder.Configuration.GetValue("Architecture:CostDays", 0), 0, 365);
             var options = new CollectorOptions
             {
                 Subscriptions = (builder.Configuration["Architecture:Subscriptions"] ?? "")
                     .Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries),
-                Tags = TagFilter.Parse(builder.Configuration["Architecture:TagKeys"])
+                ManagementGroup = builder.Configuration["Architecture:ManagementGroup"],
+                Tags = TagFilter.Parse(builder.Configuration["Architecture:TagKeys"]),
+                Costs = costDays > 0,
+                CostDays = Math.Max(1, costDays)
             };
-            return token => new AzureCollector(new AzureCli(), 6, options).CollectAsync(token);
+            var cli = string.Equals(builder.Configuration["Architecture:Transport"], "cli", StringComparison.OrdinalIgnoreCase);
+            return token => new AzureCollector(cli ? new AzureCli().ReadAsync : services.GetRequiredService<AzureRestTransport>().ReadAsync,
+                6, options).CollectAsync(token);
         });
         builder.Services.AddSingleton<TopologyRefreshService>();
         builder.Services.AddHostedService(services => services.GetRequiredService<TopologyRefreshService>());

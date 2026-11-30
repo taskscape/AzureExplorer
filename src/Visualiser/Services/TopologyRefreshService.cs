@@ -1,4 +1,6 @@
+using System.Collections.Concurrent;
 using System.Security.Cryptography;
+using System.Text;
 using System.Text.Json;
 using AzureArchitecture.Topology;
 
@@ -12,22 +14,32 @@ internal sealed record MapState(
     public bool Capturing { get; init; }
     public string? CaptureNotice { get; init; }
     public SnapshotHistoryEntry[] History { get; init; } = [];
+    // Words and names that appear in the documentation, for checking which resources it mentions.
+    public DocumentTerms Terms { get; init; } = DocumentTerms.Empty;
 }
+
+public sealed record TimelineEntry(SnapshotHistoryEntry Entry, ChangeSummary? SincePrevious);
 
 internal delegate Task<AzureSnapshot> CaptureAzureSnapshot(CancellationToken cancellationToken);
 
 internal sealed class TopologyRefreshService : BackgroundService
 {
+    private const int TimelineLength = 30;
     private readonly OpenAiTopologyExtractor analyser;
     private readonly CaptureAzureSnapshot capture;
     private readonly bool autoAnalyse;
     private readonly int historyLimit;
+    private readonly int analysisParallelism;
     private readonly TimeSpan interval;
     private readonly object sync = new();
     private readonly SemaphoreSlim readGate = new(1);
     private readonly AnalysisCache cache;
     private readonly Dictionary<string, AzureSnapshot> baselines = new(StringComparer.Ordinal);
+    private readonly ConcurrentDictionary<(string Newer, string Older), ChangeSummary> summaries = new();
     private (DateTime Timestamp, long Size)? snapshotStamp;
+    private string? documentStamp;
+    private (ArchitectureDocument[] Documents, string? Notice, string Hash, DocumentTerms Terms) documentCache = ([], null, "", DocumentTerms.Empty);
+    private (AzureSnapshot? Snapshot, string Hash)? catalog;
     private SourceData? input;
     private string? attempted;
     private MapState current = MapState.Empty;
@@ -51,6 +63,7 @@ internal sealed class TopologyRefreshService : BackgroundService
             : Path.GetFullPath(cachePath, basePath));
         autoAnalyse = configuration.GetValue("Architecture:AutoAnalyse", false);
         historyLimit = Math.Clamp(configuration.GetValue("Architecture:HistoryLimit", 100), 0, 10_000);
+        analysisParallelism = Math.Clamp(configuration.GetValue("OpenAI:Parallelism", 3), 1, 8);
         interval = TimeSpan.FromSeconds(Math.Clamp(configuration.GetValue("Architecture:RefreshSeconds", 3), 1, 300));
     }
 
@@ -59,6 +72,9 @@ internal sealed class TopologyRefreshService : BackgroundService
     public bool ApiConfigured => analyser.Configured;
     public string AnalysisHint => analyser.ConfigurationHint;
     public MapState Current => Volatile.Read(ref current);
+
+    // Raised after the state changes. Handlers run on the thread that changed it and must not block.
+    public event Action? Changed;
 
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
@@ -97,6 +113,31 @@ internal sealed class TopologyRefreshService : BackgroundService
         }
     }
 
+    // The newest archived captures, each with what changed since the capture before it. Summaries are kept,
+    // because archived captures never change.
+    public async Task<TimelineEntry[]> LoadTimelineAsync(CancellationToken cancellationToken)
+    {
+        var entries = Current.History.Take(TimelineLength + 1).ToArray();
+        var timeline = new List<TimelineEntry>();
+        for (var index = 0; index < Math.Min(entries.Length, TimelineLength); index++)
+        {
+            ChangeSummary? summary = null;
+            if (index + 1 < entries.Length)
+            {
+                var key = (entries[index].Name, entries[index + 1].Name);
+                if (!summaries.TryGetValue(key, out var known) &&
+                    await LoadHistoryAsync(key.Item2, cancellationToken) is { } older &&
+                    await LoadHistoryAsync(key.Item1, cancellationToken) is { } newer)
+                    known = summaries.GetOrAdd(key, SnapshotDiff.Compare(older, newer).Summary);
+                summary = known;
+            }
+            timeline.Add(new TimelineEntry(entries[index], summary));
+        }
+        return timeline.ToArray();
+    }
+
+    private void Notify() => Changed?.Invoke();
+
     private async Task RefreshAsync(CancellationToken cancellationToken)
     {
         await readGate.WaitAsync(cancellationToken);
@@ -115,8 +156,6 @@ internal sealed class TopologyRefreshService : BackgroundService
         var snapshot = Current.Snapshot;
         var history = Current.History;
         string? snapshotNotice = null;
-        string? documentNotice = null;
-        ArchitectureDocument[] documents = [];
         try
         {
             var file = new FileInfo(SnapshotPath);
@@ -139,19 +178,31 @@ internal sealed class TopologyRefreshService : BackgroundService
             snapshotNotice = "The snapshot could not be read. Check its schema and file permissions.";
         }
 
+        // Documents are read again only when a file is added, removed, resized or saved.
         try
         {
-            (documents, documentNotice) = await ArchitectureDocumentReader.ReadAsync(DocumentationPath, cancellationToken);
+            var stamp = ArchitectureDocumentReader.Stamp(DocumentationPath);
+            if (stamp != documentStamp)
+            {
+                var (documents, notice) = await ArchitectureDocumentReader.ReadAsync(DocumentationPath, cancellationToken);
+                documentCache = (documents, notice, Hash(documents), DocumentTerms.From(documents));
+                documentStamp = stamp;
+            }
         }
         catch (Exception error) when (error is IOException or UnauthorizedAccessException)
         {
-            documentNotice = "The documentation folder could not be read.";
+            documentStamp = null;
+            documentCache = ([], "The documentation folder could not be read.", Hash(Array.Empty<ArchitectureDocument>()), DocumentTerms.Empty);
         }
 
+        // The inventory is hashed once per capture rather than on every poll.
         var resources = snapshot?.Resources ?? [];
         string[] subscriptionIds = snapshot?.SubscriptionIds ?? [];
-        var catalogHash = Hash(new { analyser.Model, analyser.Endpoint, subscriptionIds, resources });
-        var next = new SourceData(Hash(new { catalogHash, documents }), resources, subscriptionIds, documents);
+        if (catalog is not { } known || !ReferenceEquals(known.Snapshot, snapshot))
+            catalog = known = (snapshot, Hash(new { analyser.Model, analyser.Endpoint, subscriptionIds, resources }));
+        var next = new SourceData(Hash(known.Hash + "\n" + documentCache.Hash), resources, subscriptionIds, documentCache.Documents);
+
+        bool changed;
         lock (sync)
         {
             var previous = input;
@@ -159,19 +210,25 @@ internal sealed class TopologyRefreshService : BackgroundService
             var same = previous?.Fingerprint == next.Fingerprint;
             if (!same)
                 attempted = null;
-            current = current with
+            var state = current with
             {
                 Snapshot = snapshot,
                 History = history,
                 CaptureNotice = ReferenceEquals(snapshot, current.Snapshot) ? current.CaptureNotice : null,
                 SnapshotNotice = snapshotNotice,
-                DocumentationNotice = documentNotice,
-                Documents = documents.Select(d => d.Name).ToArray(),
+                DocumentationNotice = documentCache.Notice,
+                Documents = same && current.Documents.Length == next.Documents.Length ? current.Documents : next.Documents.Select(d => d.Name).ToArray(),
+                Terms = documentCache.Terms,
                 Documentation = same ? current.Documentation : DocumentTopology.Empty,
                 AnalysisNotice = same ? current.AnalysisNotice : null,
                 Analysed = same && current.Analysed
             };
+            changed = !state.Equals(current);
+            if (changed)
+                current = state;
         }
+        if (changed)
+            Notify();
     }
 
     public async Task RefreshAzureAsync(CancellationToken cancellationToken)
@@ -182,6 +239,7 @@ internal sealed class TopologyRefreshService : BackgroundService
                 return;
             current = current with { Capturing = true, CaptureNotice = null };
         }
+        Notify();
 
         string? notice = null;
         try
@@ -205,6 +263,7 @@ internal sealed class TopologyRefreshService : BackgroundService
         {
             lock (sync)
                 current = current with { Capturing = false, CaptureNotice = notice };
+            Notify();
         }
     }
 
@@ -222,14 +281,18 @@ internal sealed class TopologyRefreshService : BackgroundService
             attempted = data.Fingerprint;
             current = current with { Analysing = true, AnalysisNotice = null };
         }
+        Notify();
 
-        var results = new List<DocumentTopology>();
+        var results = new DocumentTopology[data.Documents.Length];
         string? errorNotice = null;
         try
         {
-            // Unchanged documents are answered from the saved cache, including after a restart.
-            foreach (var document in data.Documents)
-                results.Add(await analyser.AnalyseAsync(document, data.Resources, data.SubscriptionIds, cache, cancellationToken));
+            // Documents are analysed a few at a time. Unchanged documents are answered from the saved cache,
+            // including after a restart, and results are merged in document order whatever order they finish in.
+            await Parallel.ForEachAsync(Enumerable.Range(0, data.Documents.Length),
+                new ParallelOptions { MaxDegreeOfParallelism = analysisParallelism, CancellationToken = cancellationToken },
+                async (index, token) => results[index] = await analyser.AnalyseAsync(data.Documents[index], data.Resources,
+                    data.SubscriptionIds, cache, token));
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
@@ -250,8 +313,13 @@ internal sealed class TopologyRefreshService : BackgroundService
             {
                 current = current with { Analysing = false };
                 if (input?.Fingerprint == data.Fingerprint)
-                    current = current with { Documentation = DocumentTopology.Merge(results), AnalysisNotice = errorNotice, Analysed = errorNotice is null };
+                    current = current with
+                    {
+                        Documentation = DocumentTopology.Merge(results.Where(result => result is not null)),
+                        AnalysisNotice = errorNotice, Analysed = errorNotice is null
+                    };
             }
+            Notify();
         }
     }
 
@@ -259,4 +327,47 @@ internal sealed class TopologyRefreshService : BackgroundService
 
     private sealed record SourceData(string Fingerprint, TopologyResource[] Resources, string[] SubscriptionIds,
         ArchitectureDocument[] Documents);
+}
+
+// The distinct words in the documentation, compared without case. Resource names are matched as whole words,
+// so "orders" does not match "orders-api".
+internal sealed class DocumentTerms
+{
+    private readonly HashSet<string> terms;
+
+    private DocumentTerms(HashSet<string> terms) => this.terms = terms;
+
+    public static DocumentTerms Empty { get; } = new(new HashSet<string>(StringComparer.OrdinalIgnoreCase));
+
+    public bool Mentions(string name) => name.Length > 0 && terms.Contains(name);
+
+    public static DocumentTerms From(IEnumerable<ArchitectureDocument> documents)
+    {
+        var terms = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var word = new StringBuilder();
+        void Flush()
+        {
+            var value = word.ToString().Trim('.', '-', '_');
+            if (value.Length > 0)
+            {
+                terms.Add(value);
+                foreach (var part in value.Split('.', StringSplitOptions.RemoveEmptyEntries))
+                    terms.Add(part);
+            }
+            word.Clear();
+        }
+
+        foreach (var document in documents)
+        {
+            foreach (var character in document.Text)
+            {
+                if (char.IsLetterOrDigit(character) || character is '-' or '_' or '.')
+                    word.Append(character);
+                else
+                    Flush();
+            }
+            Flush();
+        }
+        return new DocumentTerms(terms);
+    }
 }

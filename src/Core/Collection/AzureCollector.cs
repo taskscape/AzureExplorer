@@ -11,7 +11,12 @@ public sealed record CollectorOptions
 {
     // Subscription IDs or names known to Azure CLI. An empty list selects the Azure CLI default subscription.
     public IReadOnlyList<string> Subscriptions { get; init; } = [];
+    // A management group ID. Every enabled subscription below it is captured, narrowed by Subscriptions when both are set.
+    public string? ManagementGroup { get; init; }
     public TagFilter Tags { get; init; } = TagFilter.Default;
+    // Reads actual cost per resource from Cost Management. The identity needs Cost Management Reader.
+    public bool Costs { get; init; }
+    public int CostDays { get; init; } = 30;
 }
 
 public sealed class AzureCollector(ReadAzureCli read, int parallelism, CollectorOptions? options = null)
@@ -21,6 +26,12 @@ public sealed class AzureCollector(ReadAzureCli read, int parallelism, Collector
     public const string ResourceGraphPath = "/providers/Microsoft.ResourceGraph/resources?api-version=2024-04-01";
     public const string ResourceGraphQuery =
         "resources | project id, name, type, location, kind, sku, identity, managedBy, tags, properties | order by id asc";
+    public const string ResourceGroupQuery =
+        "resourcecontainers | where type =~ 'microsoft.resources/subscriptions/resourcegroups' | project id, name, location, tags | order by id asc";
+    public const string SubscriptionQuery =
+        "resourcecontainers | where type =~ 'microsoft.resources/subscriptions' | project subscriptionId, name, tenantId, " +
+        "state = tostring(properties.state) | order by subscriptionId asc";
+    public const string CostQueryVersion = "2023-11-01";
     private const string RoleAssignments = "Microsoft.Authorization/roleAssignments";
     private static readonly StringComparer Ids = StringComparer.OrdinalIgnoreCase;
     private static readonly (string Type, string Version, string? Filter)[] SubscriptionCollections =
@@ -62,20 +73,19 @@ public sealed class AzureCollector(ReadAzureCli read, int parallelism, Collector
 
     public async Task<AzureSnapshot> CollectAsync(CancellationToken cancellationToken)
     {
-        var subscriptions = SelectSubscriptions(await read(cancellationToken, "account", "list"));
+        var accounts = await read(cancellationToken, "account", "list");
+        var subscriptions = string.IsNullOrWhiteSpace(settings.ManagementGroup)
+            ? SelectSubscriptions(accounts)
+            : await SelectManagementGroupAsync(accounts, settings.ManagementGroup.Trim(), cancellationToken);
         var multiple = subscriptions.Length > 1;
         var notices = new ConcurrentBag<string>();
         var options = new ParallelOptions { MaxDegreeOfParallelism = parallelism, CancellationToken = cancellationToken };
 
-        var groupsTask = Task.WhenAll(subscriptions.Select(async subscription =>
-            (await read(cancellationToken, "group", "list", "--subscription", subscription.Id)).EnumerateArray()
-                .Select(group => new ResourceGroup(GetString(group, "name"), GetString(group, "location"), subscription.Id,
-                    TagSet.From(Value(group, "tags"), settings.Tags))).ToArray()));
+        var groupsTask = ReadGroupsAsync(subscriptions, cancellationToken);
         var inventoryTask = ReadInventoryAsync(subscriptions, notices, cancellationToken);
         await Task.WhenAll(groupsTask, inventoryTask);
 
-        var groups = (await groupsTask).SelectMany(list => list)
-            .OrderBy(group => group.Name, Ids).ThenBy(group => group.SubscriptionId, Ids).ToArray();
+        var groups = (await groupsTask).OrderBy(group => group.Name, Ids).ThenBy(group => group.SubscriptionId, Ids).ToArray();
         var details = new ConcurrentDictionary<string, JsonElement>(Ids);
         var versions = new ConcurrentDictionary<string, Lazy<Task<Dictionary<string, string>>>>(Ids);
         var alerts = new ConcurrentDictionary<string, Lazy<Task<Dictionary<string, JsonElement>>>>(Ids);
@@ -200,7 +210,129 @@ public sealed class AzureCollector(ReadAzureCli read, int parallelism, Collector
             });
         }
 
-        return Project(subscriptions, groups, details.Values, assignments, roleNames, notices);
+        var costs = settings.Costs ? await ReadCostsAsync(subscriptions, multiple, notices, options) : null;
+        return Project(subscriptions, groups, details.Values, assignments, roleNames, notices, costs);
+    }
+
+    private async Task<SubscriptionInfo[]> SelectManagementGroupAsync(JsonElement accounts, string managementGroup,
+        CancellationToken cancellationToken)
+    {
+        // Resource Graph requests are pinned to a known subscription, which selects the tenant for the token.
+        var pin = (accounts.ValueKind != JsonValueKind.Array ? null : accounts.EnumerateArray()
+            .Where(account => Guid.TryParse(GetString(account, "id"), out _))
+            .OrderByDescending(account => Value(account, "isDefault").ValueKind == JsonValueKind.True)
+            .Select(account => GetString(account, "id")).FirstOrDefault())
+            ?? throw new InvalidOperationException("Azure CLI did not report a subscription to query the management group from.");
+
+        var rows = await ReadResourceGraphAsync(SubscriptionQuery, [], pin, managementGroup, cancellationToken);
+        var found = rows.Where(row => Guid.TryParse(GetString(row, "subscriptionId"), out _) &&
+                !GetString(row, "state").Equals("Disabled", StringComparison.OrdinalIgnoreCase) &&
+                !GetString(row, "state").Equals("Deleted", StringComparison.OrdinalIgnoreCase))
+            .Select(row => new SubscriptionInfo(GetString(row, "subscriptionId"),
+                GetString(row, "name") is { Length: > 0 } name ? name : GetString(row, "subscriptionId"),
+                GetString(row, "tenantId") is { Length: > 0 } tenant ? tenant : null))
+            .DistinctBy(subscription => subscription.Id, Ids).ToArray();
+        if (settings.Subscriptions.Count > 0)
+            found = found.Where(subscription => settings.Subscriptions.Any(requested =>
+                Ids.Equals(requested.Trim(), subscription.Id) || Ids.Equals(requested.Trim(), subscription.Name))).ToArray();
+        return found.Length > 0 ? found
+            : throw new InvalidOperationException($"Management group '{managementGroup}' contains no enabled subscription that can be read.");
+    }
+
+    // Resource groups come from one Resource Graph query. If it cannot be read, each subscription's groups are listed.
+    private async Task<ResourceGroup[]> ReadGroupsAsync(SubscriptionInfo[] subscriptions, CancellationToken cancellationToken)
+    {
+        try
+        {
+            var rows = await ReadResourceGraphAsync(ResourceGroupQuery, subscriptions, subscriptions[0].Id, null, cancellationToken);
+            return rows.Select(row => (Row: row, Subscription: ArmScope.SubscriptionOf(GetString(row, "id"))))
+                .Where(entry => subscriptions.Any(subscription => Ids.Equals(subscription.Id, entry.Subscription)) &&
+                    GetString(entry.Row, "name").Length > 0)
+                .Select(entry => new ResourceGroup(GetString(entry.Row, "name"), GetString(entry.Row, "location"),
+                    subscriptions.First(subscription => Ids.Equals(subscription.Id, entry.Subscription)).Id,
+                    TagSet.From(Value(entry.Row, "tags"), settings.Tags)))
+                .ToArray();
+        }
+        catch (Exception error) when (error is InvalidOperationException or JsonException)
+        {
+            var lists = await Task.WhenAll(subscriptions.Select(async subscription =>
+                (await read(cancellationToken, "group", "list", "--subscription", subscription.Id)).EnumerateArray()
+                    .Select(group => new ResourceGroup(GetString(group, "name"), GetString(group, "location"), subscription.Id,
+                        TagSet.From(Value(group, "tags"), settings.Tags))).ToArray()));
+            return lists.SelectMany(list => list).ToArray();
+        }
+    }
+
+    // Actual cost per resource for the last complete days, from the Cost Management query API.
+    private async Task<CostSummary> ReadCostsAsync(SubscriptionInfo[] subscriptions, bool multiple, ConcurrentBag<string> notices,
+        ParallelOptions options)
+    {
+        var to = DateOnly.FromDateTime(DateTime.UtcNow).AddDays(-1);
+        var from = to.AddDays(1 - Math.Clamp(settings.CostDays, 1, 365));
+        var body = JsonSerializer.Serialize(new
+        {
+            type = "ActualCost",
+            timeframe = "Custom",
+            timePeriod = new { from = $"{from:yyyy-MM-dd}T00:00:00Z", to = $"{to:yyyy-MM-dd}T23:59:59Z" },
+            dataset = new
+            {
+                granularity = "None",
+                aggregation = new { totalCost = new { name = "Cost", function = "Sum" } },
+                grouping = new[] { new { type = "Dimension", name = "ResourceId" } }
+            }
+        });
+
+        var totals = new ConcurrentDictionary<(string Id, string Currency), decimal>();
+        await Parallel.ForEachAsync(subscriptions, options, async (subscription, token) =>
+        {
+            var path = $"/subscriptions/{subscription.Id}/providers/Microsoft.CostManagement/query";
+            string? next = $"{path}?api-version={CostQueryVersion}";
+            var pages = new HashSet<string>(StringComparer.Ordinal);
+            try
+            {
+                while (next is not null)
+                {
+                    if (!pages.Add(next))
+                        throw new InvalidOperationException("Repeated Cost Management continuation URL.");
+                    var page = await read(token, "rest", "--method", "post", "--url", next, "--body", body, "--subscription", subscription.Id);
+                    var properties = Value(page, "properties");
+                    if (Value(properties, "rows") is not { ValueKind: JsonValueKind.Array } rows ||
+                        Value(properties, "columns") is not { ValueKind: JsonValueKind.Array } columns)
+                        throw new InvalidOperationException("Unexpected Cost Management response.");
+                    var names = columns.EnumerateArray().Select(column => GetString(column, "name")).ToList();
+                    var cost = names.FindIndex(name => name is "Cost" or "PreTaxCost" or "CostUSD");
+                    var id = names.FindIndex(name => name.Equals("ResourceId", StringComparison.OrdinalIgnoreCase));
+                    var currency = names.FindIndex(name => name.Equals("Currency", StringComparison.OrdinalIgnoreCase));
+                    if (cost < 0 || id < 0)
+                        throw new InvalidOperationException("Unexpected Cost Management columns.");
+                    foreach (var row in rows.EnumerateArray())
+                    {
+                        var cells = row.EnumerateArray().ToArray();
+                        if (cells.Length != names.Count || cells[cost].ValueKind != JsonValueKind.Number ||
+                            cells[id].GetString() is not { Length: > 0 } resourceId || !ArmId.TryParse(resourceId, out _))
+                            continue;
+                        var unit = currency >= 0 && cells[currency].GetString() is { Length: > 0 } value ? value : "";
+                        totals.AddOrUpdate((resourceId.ToLowerInvariant(), unit), cells[cost].GetDecimal(), (_, sum) => sum + cells[cost].GetDecimal());
+                    }
+
+                    var link = GetString(properties, "nextLink");
+                    next = null;
+                    if (link.Length == 0)
+                        continue;
+                    var relative = Uri.TryCreate(link, UriKind.Absolute, out var continuation) ? continuation.PathAndQuery : link;
+                    if (!relative.Split('?', 2)[0].Equals(path, StringComparison.OrdinalIgnoreCase))
+                        throw new InvalidOperationException("Unexpected Cost Management continuation URL.");
+                    next = relative;
+                }
+            }
+            catch (Exception error) when (error is InvalidOperationException or JsonException or FormatException)
+            {
+                notices.Add($"Cost data unavailable{In(subscription, multiple)}. Cost Management Reader access is required.");
+            }
+        });
+
+        return new CostSummary(from, to, totals.Select(entry => new ResourceCost(entry.Key.Id, Math.Round(entry.Value, 2), entry.Key.Currency))
+            .OrderBy(cost => cost.ResourceId, Ids).ThenBy(cost => cost.Currency, StringComparer.Ordinal).ToArray());
     }
 
     private static string In(SubscriptionInfo subscription, bool multiple) => multiple ? $" in {subscription.Name}" : "";
@@ -239,7 +371,11 @@ public sealed class AzureCollector(ReadAzureCli read, int parallelism, Collector
     {
         try
         {
-            return await ReadResourceGraphAsync(subscriptions, cancellationToken);
+            // A management group scope keeps the request small for a large tenant. Rows are kept to the selected subscriptions.
+            var group = string.IsNullOrWhiteSpace(settings.ManagementGroup) ? null : settings.ManagementGroup.Trim();
+            var rows = await ReadResourceGraphAsync(ResourceGraphQuery, subscriptions, subscriptions[0].Id, group, cancellationToken);
+            return group is null ? rows : rows.Where(row => subscriptions.Any(subscription =>
+                Ids.Equals(subscription.Id, ArmScope.SubscriptionOf(GetString(row, "id"))))).ToList();
         }
         catch (Exception error) when (error is InvalidOperationException or JsonException)
         {
@@ -250,7 +386,8 @@ public sealed class AzureCollector(ReadAzureCli read, int parallelism, Collector
         }
     }
 
-    private async Task<List<JsonElement>> ReadResourceGraphAsync(SubscriptionInfo[] subscriptions, CancellationToken cancellationToken)
+    private async Task<List<JsonElement>> ReadResourceGraphAsync(string query, SubscriptionInfo[] subscriptions, string pin,
+        string? managementGroup, CancellationToken cancellationToken)
     {
         var rows = new List<JsonElement>();
         var tokens = new HashSet<string>(StringComparer.Ordinal);
@@ -260,14 +397,15 @@ public sealed class AzureCollector(ReadAzureCli read, int parallelism, Collector
             var requestOptions = new Dictionary<string, object> { ["resultFormat"] = "objectArray", ["$top"] = 1000 };
             if (skipToken is not null)
                 requestOptions["$skipToken"] = skipToken;
-            var body = JsonSerializer.Serialize(new
-            {
-                subscriptions = subscriptions.Select(subscription => subscription.Id),
-                query = ResourceGraphQuery,
-                options = requestOptions
-            });
-            var page = await read(cancellationToken, "rest", "--method", "post", "--url", ResourceGraphPath, "--body", body,
-                "--subscription", subscriptions[0].Id);
+            var request = new Dictionary<string, object>();
+            if (managementGroup is not null)
+                request["managementGroups"] = new[] { managementGroup };
+            else
+                request["subscriptions"] = subscriptions.Select(subscription => subscription.Id).ToArray();
+            request["query"] = query;
+            request["options"] = requestOptions;
+            var page = await read(cancellationToken, "rest", "--method", "post", "--url", ResourceGraphPath, "--body",
+                JsonSerializer.Serialize(request), "--subscription", pin);
             if (Value(page, "data") is not { ValueKind: JsonValueKind.Array } data)
                 throw new InvalidOperationException("Unexpected Azure Resource Graph response.");
             rows.AddRange(data.EnumerateArray());
@@ -358,11 +496,13 @@ public sealed class AzureCollector(ReadAzureCli read, int parallelism, Collector
     }
 
     private AzureSnapshot Project(SubscriptionInfo[] subscriptions, ResourceGroup[] groups, IEnumerable<JsonElement> details,
-        IEnumerable<JsonElement> assignments, IReadOnlyDictionary<string, string> roleNames, IEnumerable<string> notices)
+        IEnumerable<JsonElement> assignments, IReadOnlyDictionary<string, string> roleNames, IEnumerable<string> notices,
+        CostSummary? costs)
     {
         var resources = new Dictionary<string, TopologyResource>(Ids);
         var connections = new List<Connection>();
-        var inventory = details.Select(item => (Item: item, Resource: TryResource(item, settings.Tags, out var r) ? r : null))
+        var inventory = details.Select(item => (Item: item,
+                Resource: TryResource(item, settings.Tags, out var r) ? r with { Settings = SettingSet.Read(item) } : null))
             .Where(entry => entry.Resource is not null).Select(entry => (entry.Item, Resource: entry.Resource!)).ToArray();
 
         foreach (var (_, resource) in inventory)
@@ -388,7 +528,13 @@ public sealed class AzureCollector(ReadAzureCli read, int parallelism, Collector
             .ThenBy(c => c.Evidence, StringComparer.Ordinal).ToArray();
         return new AzureSnapshot(AzureSnapshot.CurrentVersion, DateTimeOffset.UtcNow, subscriptions, groups,
             resources.Values.OrderBy(r => r.Id, Ids).ToArray(), projected,
-            notices.Distinct().Order(StringComparer.Ordinal).ToArray());
+            notices.Distinct().Order(StringComparer.Ordinal).ToArray(),
+            // Cost Management reports lower-case IDs. Captured resources keep their ARM casing.
+            costs is null ? null : costs with
+            {
+                Resources = costs.Resources.Select(cost => resources.TryGetValue(cost.ResourceId, out var owner) ? cost with { ResourceId = owner.Id } : cost)
+                    .ToArray()
+            });
     }
 
     // A role assignment to a managed identity becomes a link from the resource holding that identity to the

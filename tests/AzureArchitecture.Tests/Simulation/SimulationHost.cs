@@ -14,18 +14,23 @@ internal sealed class SimulationHost(WebApplication app, TemporaryDirectory dire
     public TopologyRefreshService RefreshService => app.Services.GetRequiredService<TopologyRefreshService>();
 
     public static async Task<SimulationHost> StartAsync(int port, CancellationToken cancellationToken,
-        bool includeSnapshot = true, bool autoAnalyse = true)
+        bool includeSnapshot = true, bool autoAnalyse = true, bool seedHistory = false)
     {
         var directory = new TemporaryDirectory();
         WebApplication? app = null;
         try
         {
-            var azure = new AzureCliReplay();
+            var azure = new AzureCliReplay { Options = new() { Costs = true } };
             var snapshotPath = Path.Combine(directory.Path, "snapshot.json");
             var docsPath = Path.Combine(directory.Path, "documentation");
             CopyDocumentation(docsPath);
             if (includeSnapshot)
-                await SnapshotFile.PublishAsync(snapshotPath, await azure.CaptureAsync(cancellationToken), cancellationToken);
+            {
+                var snapshot = await azure.CaptureAsync(cancellationToken);
+                if (seedHistory)
+                    await SnapshotHistory.ArchiveAsync(snapshotPath, EarlierCapture(snapshot), 100, cancellationToken);
+                await SnapshotFile.PublishAsync(snapshotPath, snapshot, cancellationToken);
+            }
 
             app = VisualiserApplication.Build([
                 "--contentRoot", VisualiserContentRoot(), "--urls", $"http://127.0.0.1:{port}",
@@ -81,6 +86,34 @@ internal sealed class SimulationHost(WebApplication app, TemporaryDirectory dire
                 throw new InvalidOperationException($"Simulated document analysis failed: {error}");
             await Task.Delay(50, timeout.Token);
         }
+    }
+
+    // A capture from the day before: the App Service plan ran a smaller SKU, the SQL server accepted public
+    // traffic, the private endpoint did not exist yet, and a Redis cache that has since been deleted served the API.
+    internal static AzureSnapshot EarlierCapture(AzureSnapshot current)
+    {
+        var plan = current.Resources.Single(resource => resource.Name == "asp-northstar-commerce");
+        var api = current.Resources.Single(resource => resource.Name == "order-routing-api");
+        var endpoint = current.Resources.Single(resource => resource.Name == "pe-fulfillment-sql");
+        var cache = new TopologyResource(plan.Id.Replace("Microsoft.Web/serverfarms/asp-northstar-commerce", "Microsoft.Cache/redis/legacy-orders-cache"),
+            "legacy-orders-cache", "Microsoft.Cache/redis", plan.Group, "westeurope", null, null, "Standard",
+            Settings: new SettingSet([new("publicNetworkAccess", "Enabled")]));
+        return current with
+        {
+            CapturedAt = current.CapturedAt.AddDays(-1),
+            Resources = [.. current.Resources.Where(resource => resource.Id != endpoint.Id && !resource.Id.StartsWith(endpoint.Id + "/", StringComparison.OrdinalIgnoreCase))
+                .Select(resource => resource.Name switch
+                {
+                    "asp-northstar-commerce" => resource with { Sku = "P1v2" },
+                    "sql-northstar-fulfillment" => resource with
+                    {
+                        Settings = new SettingSet([new("minimumTlsVersion", "1.2"), new("publicNetworkAccess", "Enabled")])
+                    },
+                    _ => resource
+                }), cache],
+            Connections = [.. current.Connections.Where(link => link.From != endpoint.Id && link.To != endpoint.Id),
+                new Connection(api.Id, cache.Id, ConnectionKind.Dependency, "Session cache", EvidenceSource.Azure, "properties.cache")]
+        };
     }
 
     private static void CopyDocumentation(string destination)

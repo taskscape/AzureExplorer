@@ -3,7 +3,8 @@ using AzureArchitecture.Collector;
 using AzureArchitecture.Topology;
 
 const string Usage = "Usage: Collector [--output <snapshot.json>] [--watch <seconds>] [--parallelism <1–16>]\n" +
-    "                 [--subscription <id or name>]... [--tag-keys <key,key|*|none>] [--history <0–10000>]";
+    "                 [--subscription <id or name>]... [--management-group <id>] [--tag-keys <key,key|*|none>]\n" +
+    "                 [--history <0–10000>] [--cost-days <0–365>] [--transport <http|cli>]";
 
 if (args.Contains("--help") || args.Contains("-h"))
 {
@@ -17,6 +18,9 @@ var parallelism = 6;
 var history = 100;
 var subscriptions = new List<string>();
 var tags = TagFilter.Default;
+string? managementGroup = null;
+var costDays = 0;
+var transport = "http";
 for (var index = 0; index < args.Length; index += 2)
 {
     if (index + 1 < args.Length)
@@ -30,6 +34,9 @@ for (var index = 0; index < args.Length; index += 2)
             case "--history" when int.TryParse(value, out history) && history is >= 0 and <= 10_000: continue;
             case "--subscription" when !string.IsNullOrWhiteSpace(value): subscriptions.Add(value); continue;
             case "--tag-keys" when !string.IsNullOrWhiteSpace(value): tags = TagFilter.Parse(value); continue;
+            case "--management-group" when !string.IsNullOrWhiteSpace(value): managementGroup = value.Trim(); continue;
+            case "--cost-days" when int.TryParse(value, out costDays) && costDays is >= 0 and <= 365: continue;
+            case "--transport" when value is "http" or "cli": transport = value; continue;
         }
     }
 
@@ -47,7 +54,12 @@ Console.CancelKeyPress += (_, eventArgs) =>
 try
 {
     output = Path.GetFullPath(output);
-    var collector = new AzureCollector(new AzureCli(), parallelism, new CollectorOptions { Subscriptions = subscriptions, Tags = tags });
+    using var rest = transport == "http" ? new AzureRestTransport() : null;
+    ReadAzureCli read = rest is not null ? rest.ReadAsync : new AzureCli().ReadAsync;
+    var collector = new AzureCollector(read, parallelism, new CollectorOptions
+    {
+        Subscriptions = subscriptions, ManagementGroup = managementGroup, Tags = tags, Costs = costDays > 0, CostDays = Math.Max(1, costDays)
+    });
     do
     {
         try
