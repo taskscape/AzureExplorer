@@ -33,9 +33,10 @@ public sealed class DocumentationTests
                 """);
         }
 
-        var (documents, notice) = await ArchitectureDocumentReader.ReadAsync(directory.Path, CancellationToken.None);
+        var (documents, notice, retryRequired) = await ArchitectureDocumentReader.ReadAsync(directory.Path, CancellationToken.None);
 
         Assert.Equal("4 document(s) skipped. Check format, access and size.", notice);
+        Assert.False(retryRequired);
         Assert.Collection(documents,
             word => Assert.Equal(new ArchitectureDocument(Path.Combine("runbooks", "handoff.docx"), "Warehouse Bridge\nPublishes adjustments."), word),
             markdown => Assert.Equal(new ArchitectureDocument(Path.Combine("runbooks", "main.MD"), "A hybrid runbook."), markdown));
@@ -48,7 +49,7 @@ public sealed class DocumentationTests
         for (var index = 101; index >= 0; index--)
             await File.WriteAllTextAsync(Path.Combine(directory.Path, $"{index:000}.md"), "Simulated instructions.");
 
-        var (documents, notice) = await ArchitectureDocumentReader.ReadAsync(directory.Path, CancellationToken.None);
+        var (documents, notice, _) = await ArchitectureDocumentReader.ReadAsync(directory.Path, CancellationToken.None);
 
         Assert.Equal(100, documents.Length);
         Assert.Equal("000.md", documents[0].Name);
@@ -57,10 +58,37 @@ public sealed class DocumentationTests
     }
 
     [Fact]
+    public async Task Retries_a_locked_document_when_its_folder_stamp_is_unchanged()
+    {
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(20));
+        await using var host = await SimulationHost.StartAsync(0, deadline.Token, autoAnalyse: false);
+        var refresh = host.RefreshService;
+        var path = Path.Combine(refresh.DocumentationPath, "temporary-lock.md");
+        var staged = Path.Combine(Path.GetDirectoryName(refresh.DocumentationPath)!, "temporary-lock.md");
+        await File.WriteAllTextAsync(staged, "A recovered runbook.", deadline.Token);
+
+        string? stamp;
+        await using (var locked = File.Open(staged, FileMode.Open, FileAccess.Read, FileShare.Delete))
+        {
+            File.Move(staged, path);
+            stamp = ArchitectureDocumentReader.Stamp(refresh.DocumentationPath);
+            while (refresh.Current.DocumentationNotice is null)
+                await Task.Delay(50, deadline.Token);
+            Assert.DoesNotContain("temporary-lock.md", refresh.Current.Documents);
+        }
+
+        Assert.Equal(stamp, ArchitectureDocumentReader.Stamp(refresh.DocumentationPath));
+        while (refresh.Current.DocumentationNotice is not null)
+            await Task.Delay(50, deadline.Token);
+        Assert.Contains("temporary-lock.md", refresh.Current.Documents);
+        Assert.True(refresh.Current.Terms.Mentions("recovered"));
+    }
+
+    [Fact]
     public async Task Merges_evidence_backed_document_flows_and_reuses_the_referenced_transit_network()
     {
         var snapshot = await new AzureCliReplay().CaptureAsync(CancellationToken.None);
-        var (docs, notice) = await ArchitectureDocumentReader.ReadAsync(Path.Combine(FixtureFiles.Root, "Documentation"), CancellationToken.None);
+        var (docs, notice, _) = await ArchitectureDocumentReader.ReadAsync(Path.Combine(FixtureFiles.Root, "Documentation"), CancellationToken.None);
         Assert.Null(notice);
         using var replay = new DocumentAnalysisReplay();
         using var client = new HttpClient(replay, disposeHandler: false);

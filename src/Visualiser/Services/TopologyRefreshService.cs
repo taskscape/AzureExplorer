@@ -38,6 +38,7 @@ internal sealed class TopologyRefreshService : BackgroundService
     private readonly ConcurrentDictionary<(string Newer, string Older), ChangeSummary> summaries = new();
     private (DateTime Timestamp, long Size)? snapshotStamp;
     private string? documentStamp;
+    private bool retryDocuments;
     private (ArchitectureDocument[] Documents, string? Notice, string Hash, DocumentTerms Terms) documentCache = ([], null, "", DocumentTerms.Empty);
     private (AzureSnapshot? Snapshot, string Hash)? catalog;
     private SourceData? input;
@@ -178,20 +179,25 @@ internal sealed class TopologyRefreshService : BackgroundService
             snapshotNotice = "The snapshot could not be read. Check its schema and file permissions.";
         }
 
-        // Documents are read again only when a file is added, removed, resized or saved.
+        // Reuse unchanged documents after a successful read, but try again after a transient failure.
         try
         {
             var stamp = ArchitectureDocumentReader.Stamp(DocumentationPath);
-            if (stamp != documentStamp)
+            if (retryDocuments || stamp != documentStamp)
             {
-                var (documents, notice) = await ArchitectureDocumentReader.ReadAsync(DocumentationPath, cancellationToken);
-                documentCache = (documents, notice, Hash(documents), DocumentTerms.From(documents));
+                var (documents, notice, retryRequired) = await ArchitectureDocumentReader.ReadAsync(DocumentationPath, cancellationToken);
+                if (!documentCache.Documents.SequenceEqual(documents))
+                    documentCache = (documents, notice, Hash(documents), DocumentTerms.From(documents));
+                else
+                    documentCache.Notice = notice;
                 documentStamp = stamp;
+                retryDocuments = retryRequired;
             }
         }
         catch (Exception error) when (error is IOException or UnauthorizedAccessException)
         {
             documentStamp = null;
+            retryDocuments = true;
             documentCache = ([], "The documentation folder could not be read.", Hash(Array.Empty<ArchitectureDocument>()), DocumentTerms.Empty);
         }
 

@@ -526,7 +526,7 @@ public sealed class VisualiserTests(BrowserFixture fixture) : IClassFixture<Brow
         await Expect(page).ToHaveURLAsync(new Regex(@"[?&]sort=cost"));
         await Expect(rows.First).ToContainTextAsync("sql-northstar-fulfillment");
         await Expect(rows.First).ToContainTextAsync("310");
-        await Expect(page.Locator(".inventory-table th[aria-sort='ascending']")).ToContainTextAsync("Cost");
+        await Expect(page.Locator(".inventory-table th[aria-sort='descending']")).ToContainTextAsync("Cost ↓");
 
         await page.GetByRole(AriaRole.Combobox, new() { Name = "Filter by type" }).SelectOptionAsync("Microsoft.Web/sites");
         await Expect(page).ToHaveURLAsync(new Regex(@"[?&]type=Microsoft.Web%2Fsites"));
@@ -537,7 +537,11 @@ public sealed class VisualiserTests(BrowserFixture fixture) : IClassFixture<Brow
 
         await page.Locator(".inventory-table th").GetByRole(AriaRole.Button, new() { Name = "Dependents" }).ClickAsync();
         await Expect(page).ToHaveURLAsync(new Regex(@"[?&]sort=dependents"));
-        await Expect(page.Locator(".inventory-table th[aria-sort='ascending']")).ToContainTextAsync("Dependents");
+        await Expect(page.Locator(".inventory-table th[aria-sort='descending']")).ToContainTextAsync("Dependents ↓");
+        await page.Locator(".inventory-table th").GetByRole(AriaRole.Button, new() { Name = "Exposure" }).ClickAsync();
+        await Expect(page.Locator(".inventory-table th[aria-sort='descending']")).ToContainTextAsync("Exposure ↓");
+        await page.Locator(".inventory-table th").GetByRole(AriaRole.Button, new() { Name = "Exposure" }).ClickAsync();
+        await Expect(page.Locator(".inventory-table th[aria-sort='ascending']")).ToContainTextAsync("Exposure ↑");
     }
 
     [Fact]

@@ -15,6 +15,7 @@ public sealed class SettingSet(IEnumerable<KeyValuePair<string, string>> setting
     public const string AllowBlobPublicAccess = "allowBlobPublicAccess";
     public const string LocalAuthentication = "localAuthentication";
     public const string ExternalIngress = "externalIngress";
+    public const string InternalEnvironment = "internalEnvironment";
     public const string AdminUser = "adminUser";
     public const string PrivateEndpoints = "privateEndpoints";
     public const string Zones = "zones";
@@ -50,6 +51,7 @@ public sealed class SettingSet(IEnumerable<KeyValuePair<string, string>> setting
         if (Flag(properties, "allowSharedKeyAccess") is { } sharedKey)
             Add(LocalAuthentication, sharedKey == "true" ? "Enabled" : "Disabled");
         Add(ExternalIngress, Flag(Value(Value(properties, "configuration"), "ingress"), "external"));
+        Add(InternalEnvironment, Flag(Value(properties, "vnetConfiguration"), "internal"));
         Add(AdminUser, Flag(properties, "adminUserEnabled"));
         if (Value(properties, "privateEndpointConnections") is { ValueKind: JsonValueKind.Array } connections)
         {
@@ -103,6 +105,10 @@ public sealed class SecurityReview
     public const string Reachable = "Reachable from the internet";
     public const string EntryPoint = "Internet entry point";
     private static readonly StringComparer Ids = StringComparer.OrdinalIgnoreCase;
+    private const string NetworkInterface = "Microsoft.Network/networkInterfaces";
+    private const string VirtualMachine = "Microsoft.Compute/virtualMachines";
+    private const string ContainerApp = "Microsoft.App/containerApps";
+    private const string ContainerEnvironment = "Microsoft.App/managedEnvironments";
     private static readonly HashSet<string> PrivilegedRoles = new(StringComparer.OrdinalIgnoreCase)
     {
         "Owner", "Contributor", "User Access Administrator", "Role Based Access Control Administrator"
@@ -137,23 +143,33 @@ public sealed class SecurityReview
             .ToDictionary(resource => resource.Id, Ids);
         var result = new Dictionary<string, (Exposure Level, string Reason)>(Ids);
         var findings = new List<SecurityFinding>();
+        var azureConfiguration = connections.Where(link => link.Source == EvidenceSource.Azure &&
+            link.Kind is ConnectionKind.Reference or ConnectionKind.Dependency).ToArray();
+        var hosting = azureConfiguration.Where(link => Ids.Equals(link.Evidence, "properties.environmentId") ||
+            Ids.Equals(link.Evidence, "properties.managedEnvironmentId")).ToLookup(link => link.From, link => link.To, Ids);
 
         foreach (var resource in byId.Values)
         {
-            if (Classify(resource) is { } classified)
+            var classification = Ids.Equals(resource.Type, ContainerApp)
+                ? ClassifyContainerApp(resource, hosting[resource.Id], byId) : Classify(resource);
+            if (classification is { } classified)
                 result[resource.Id] = classified;
         }
 
         // A public IP makes the resources that attach it reachable, and a network interface passes that on to its VM.
         var publicAddresses = byId.Values.Where(resource => Ids.Equals(resource.Type, "Microsoft.Network/publicIPAddresses"))
             .Select(resource => resource.Id).ToHashSet(Ids);
-        var holders = connections.Where(link => link.Source == EvidenceSource.Azure && publicAddresses.Contains(link.To) &&
-                byId.ContainsKey(link.From)).Select(link => link.From).ToHashSet(Ids);
-        foreach (var holder in holders.ToArray())
+        var holders = azureConfiguration.Where(link => publicAddresses.Contains(link.To))
+            .Select(link => PublicIpHolder(link, byId)).OfType<string>().ToHashSet(Ids);
+        var interfaces = holders.Where(id => Ids.Equals(byId[id].Type, NetworkInterface)).ToHashSet(Ids);
+        foreach (var link in azureConfiguration)
         {
-            if (byId[holder].Type.Equals("Microsoft.Network/networkInterfaces", StringComparison.OrdinalIgnoreCase))
-                holders.UnionWith(connections.Where(link => Ids.Equals(link.To, holder) && byId.ContainsKey(link.From))
-                    .Select(link => link.From));
+            if (interfaces.Contains(link.To) && Ids.Equals(link.Evidence, "properties.networkProfile.networkInterfaces[].id") &&
+                Ids.Equals(byId.GetValueOrDefault(link.From)?.Type, VirtualMachine))
+                holders.Add(link.From);
+            if (interfaces.Contains(link.From) && Ids.Equals(link.Evidence, "properties.virtualMachine.id") &&
+                Ids.Equals(byId.GetValueOrDefault(link.To)?.Type, VirtualMachine))
+                holders.Add(link.To);
         }
         foreach (var holder in holders)
             result[holder] = (Exposure.Public, "Attached to a public IP address");
@@ -198,13 +214,60 @@ public sealed class SecurityReview
             .ThenBy(finding => finding.Title, StringComparer.Ordinal).ToArray());
     }
 
+    private static string? PublicIpHolder(Connection link, Dictionary<string, TopologyResource> resources)
+    {
+        if (!resources.TryGetValue(link.From, out var owner))
+            return null;
+        var path = link.Evidence.ToLowerInvariant();
+        if (path == "properties.publicipaddress.id" && owner.ParentId is { } parentId &&
+            resources.TryGetValue(parentId, out var parent))
+        {
+            // ARM can return the IP configuration as a child with its own ID and properties.
+            if (Ids.Equals(owner.Type, parent.Type + "/ipConfigurations"))
+                path = "properties.ipconfigurations[].properties.publicipaddress.id";
+            else if (Ids.Equals(owner.Type, parent.Type + "/frontendIPConfigurations"))
+                path = "properties.frontendipconfigurations[].properties.publicipaddress.id";
+            owner = parent;
+        }
+
+        return (owner.Type.ToLowerInvariant(), path) switch
+        {
+            ("microsoft.network/networkinterfaces" or "microsoft.network/virtualnetworkgateways" or
+                "microsoft.network/azurefirewalls" or "microsoft.network/bastionhosts", "properties.ipconfigurations[].properties.publicipaddress.id") => owner.Id,
+            ("microsoft.network/loadbalancers" or "microsoft.network/applicationgateways", "properties.frontendipconfigurations[].properties.publicipaddress.id") => owner.Id,
+            ("microsoft.network/azurefirewalls", "properties.managementipconfiguration.properties.publicipaddress.id") => owner.Id,
+            _ => null
+        };
+    }
+
+    private static (Exposure, string)? ClassifyContainerApp(TopologyResource app, IEnumerable<string> environmentIds,
+        Dictionary<string, TopologyResource> resources)
+    {
+        var ingress = app.Settings?.GetValueOrDefault(SettingSet.ExternalIngress);
+        if (ingress == "false")
+            return (Exposure.Private, "Ingress is internal only");
+        if (ingress != "true")
+            return null;
+
+        var hosts = environmentIds.Distinct(Ids).Take(2).ToArray();
+        if (hosts.Length != 1 || !resources.TryGetValue(hosts[0], out var environment) || !Ids.Equals(environment.Type, ContainerEnvironment))
+            return null;
+        return Classify(environment) switch
+        {
+            { Item1: Exposure.Private } => (Exposure.Private, "The Container Apps environment has private inbound access"),
+            { Item1: Exposure.Restricted } => (Exposure.Restricted, "The Container Apps environment restricts inbound access"),
+            { Item1: Exposure.Public } => (Exposure.Public, "External ingress is enabled in a public Container Apps environment"),
+            _ => null
+        };
+    }
+
     private static (Exposure, string)? Classify(TopologyResource resource)
     {
         if (EntryPoints.Contains(resource.Type))
             return (Exposure.Public, "Public endpoint by design");
         var settings = resource.Settings;
-        if (settings?.GetValueOrDefault(SettingSet.ExternalIngress) is { } ingress)
-            return ingress == "true" ? (Exposure.Public, "External ingress is enabled") : (Exposure.Private, "Ingress is internal only");
+        if (Ids.Equals(resource.Type, ContainerEnvironment) && settings?.GetValueOrDefault(SettingSet.InternalEnvironment) == "true")
+            return (Exposure.Private, "The Container Apps environment has an internal load balancer");
         switch (settings?.GetValueOrDefault(SettingSet.PublicNetworkAccess)?.ToLowerInvariant())
         {
             case "disabled":

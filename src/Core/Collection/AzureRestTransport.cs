@@ -28,13 +28,14 @@ public sealed class AzureRestTransport : IDisposable
 
     public AzureRestTransport(HttpMessageHandler? handler = null, ReadAzureCli? cli = null)
     {
-        client = handler is null ? new HttpClient() : new HttpClient(handler, disposeHandler: false);
+        client = handler is null ? new HttpClient(new HttpClientHandler { AllowAutoRedirect = false })
+            : new HttpClient(handler, disposeHandler: false);
         client.Timeout = TimeSpan.FromSeconds(100);
         var azureCli = new Lazy<AzureCli>(() => new AzureCli());
         this.cli = cli ?? ((token, arguments) => azureCli.Value.ReadAsync(token, arguments));
     }
 
-    // The longest pause honoured from a Retry-After header before a throttled request is sent again.
+    // Caps the fallback backoff when Azure does not specify Retry-After.
     public TimeSpan MaxRetryDelay { get; init; } = TimeSpan.FromSeconds(30);
 
     public async Task<JsonElement> ReadAsync(CancellationToken cancellationToken, params string[] arguments)
@@ -83,8 +84,18 @@ public sealed class AzureRestTransport : IDisposable
         if (!ArmId.TryParse(id, out var resource))
             throw new InvalidOperationException("Unsupported Azure resource ID.");
         var provider = resource.Type.Split('/')[0];
-        var available = await versions.GetOrAdd(provider, key => new Lazy<Task<Dictionary<string, string>>>(
-            () => ReadVersionsAsync(key, subscription, cancellationToken))).Value;
+        var lookup = versions.GetOrAdd(provider, key => new Lazy<Task<Dictionary<string, string>>>(
+            () => ReadVersionsAsync(key, subscription, cancellationToken)));
+        Dictionary<string, string> available;
+        try
+        {
+            available = await lookup.Value;
+        }
+        catch
+        {
+            versions.TryRemove(new KeyValuePair<string, Lazy<Task<Dictionary<string, string>>>>(provider, lookup));
+            throw;
+        }
         if (!available.TryGetValue(resource.Type[(provider.Length + 1)..], out var version))
             throw new InvalidOperationException($"No API version available for {resource.Type}.");
         var path = string.Join('/', resource.Id.Split('/').Select(Uri.EscapeDataString));
@@ -179,8 +190,12 @@ public sealed class AzureRestTransport : IDisposable
                 {
                     var delay = response.Headers.RetryAfter?.Delta ??
                         (response.Headers.RetryAfter?.Date is { } date ? date - DateTimeOffset.UtcNow : Backoff(attempt));
-                    await Task.Delay(delay < TimeSpan.Zero ? TimeSpan.Zero : delay > MaxRetryDelay ? MaxRetryDelay : delay, cancellationToken);
-                    continue;
+                    // An unrepresentable wait ends this request instead of retrying before Azure asked us to.
+                    if (delay.TotalMilliseconds <= uint.MaxValue - 1)
+                    {
+                        await Task.Delay(delay < TimeSpan.Zero ? TimeSpan.Zero : delay, cancellationToken);
+                        continue;
+                    }
                 }
                 if (!response.IsSuccessStatusCode)
                     throw new InvalidOperationException($"Azure Resource Manager returned HTTP {status} for {describe}.");

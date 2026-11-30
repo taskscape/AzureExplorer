@@ -90,6 +90,110 @@ public sealed class ScaleAndReportTests
         Assert.DoesNotContain("<section id=\"drift\">", html);
     }
 
+    [Fact]
+    public async Task Badges_public_tag_groups_and_folded_group_cards_and_handles_an_absent_parent()
+    {
+        var snapshot = await new AzureCliReplay().CaptureAsync(CancellationToken.None);
+        var endpoint = snapshot.Resources.Single(resource => resource.Name == "northstar-storefront");
+        var profile = snapshot.Resources.Single(resource => resource.Id == endpoint.ParentId);
+        var group = snapshot.Groups.Single(group => group.Name == profile.Group);
+        var index = new TopologyIndex(MapState.Empty with { Snapshot = snapshot }, false, null, null);
+        var groupView = new ExplorerModel(index, new ExplorerOptions { Group = group.Key, ExposedOnly = true });
+
+        Assert.False(index.ResourceNode(profile).Exposed);
+        Assert.True(Assert.Single(groupView.Layout.Cards, card => card.Node.Key == profile.Id).Node.Exposed);
+
+        var withoutParent = snapshot with
+        {
+            Resources = [endpoint with { Tags = null }],
+            Groups = [group with { Tags = new TagSet([new("workload", "storefront")]) }],
+            Connections = []
+        };
+        Assert.True(withoutParent.IsValid());
+        var tags = new TopologyIndex(MapState.Empty with { Snapshot = withoutParent }, false, "workload", null);
+        var overview = new ExplorerModel(tags, new ExplorerOptions { ExposedOnly = true });
+        var tagCard = Assert.Single(overview.Layout.Cards).Node;
+        Assert.Equal("workload: storefront", tagCard.Name);
+        Assert.True(tagCard.Exposed);
+    }
+
+    [Fact]
+    public async Task Traces_a_child_queue_without_including_sibling_queue_consumers()
+    {
+        var snapshot = await new AzureCliReplay().CaptureAsync(CancellationToken.None);
+        var queue = snapshot.Resources.Single(resource => resource.Name == "order-intake");
+        var sibling = queue with { Id = queue.ParentId + "/queues/another-queue", Name = "another-queue" };
+        var first = snapshot.Resources.Single(resource => resource.Name == "order-routing-api");
+        var other = snapshot.Resources.Single(resource => resource.Name == "fulfillment-worker");
+        Assert.NotNull(queue.ParentId);
+        var topology = snapshot with
+        {
+            Resources = [.. snapshot.Resources, sibling],
+            Connections =
+            [
+                new Connection(first.Id, queue.Id, ConnectionKind.Dependency, "Consumes", EvidenceSource.Azure, "test"),
+                new Connection(other.Id, sibling.Id, ConnectionKind.Dependency, "Consumes", EvidenceSource.Azure, "test")
+            ]
+        };
+        var index = new TopologyIndex(MapState.Empty with { Snapshot = topology }, false, null, null);
+        var options = new ExplorerOptions { View = ExplorerView.ResourceMap, Selection = queue.Id };
+
+        var active = new ExplorerModel(index, options with { Trace = TraceMode.Impact });
+
+        Assert.Equal(queue.Id, active.Trace!.Root);
+        Assert.Equal(first.Id, Assert.Single(active.Trace.Reached).Node.Key);
+        Assert.True(new ExplorerModel(index, options).Folded);
+    }
+
+    [Fact]
+    public async Task Draws_a_removed_baseline_resource_once_when_the_current_capture_references_it()
+    {
+        var snapshot = await new AzureCliReplay().CaptureAsync(CancellationToken.None);
+        var baseline = SimulationHost.EarlierCapture(snapshot);
+        var removed = baseline.Resources.Single(resource => resource.Name == "legacy-orders-cache");
+        var api = snapshot.Resources.Single(resource => resource.Name == "order-routing-api");
+        var current = snapshot with
+        {
+            Resources = [.. snapshot.Resources, removed with { External = true, Sku = null, Settings = null }],
+            Connections = [.. snapshot.Connections, new Connection(api.Id, removed.Id, ConnectionKind.Dependency,
+                "Cache", EvidenceSource.Azure, "properties.cacheId")]
+        };
+        var index = new TopologyIndex(MapState.Empty with { Snapshot = current }, false, null, baseline);
+
+        Assert.Equal(removed, index.FindAny(removed.Id));
+        Assert.DoesNotContain(index.Resources, resource => resource.Id == removed.Id);
+        Assert.Null(index.PortalLink(removed.Id));
+        var map = new ExplorerModel(index, new ExplorerOptions { View = ExplorerView.ResourceMap, Selection = removed.Id });
+        var group = new ExplorerModel(index, new ExplorerOptions { Group = index.GroupKey(api) });
+        Assert.Equal(NodeMark.Removed, map.SelectedNode!.Mark);
+        Assert.False(map.SelectedNode.CanOpen);
+        Assert.False(map.CanTrace(map.SelectedNode));
+        Assert.Equal(NodeMark.Removed, Assert.Single(map.Layout.Cards, card => card.Node.Key == removed.Id).Node.Mark);
+        Assert.Equal(NodeMark.Removed, Assert.Single(group.Layout.Cards, card => card.Node.Key == removed.Id).Node.Mark);
+        Assert.Contains(map.Layout.Arrows, arrow => !arrow.Edge.Removed && arrow.Edge.From == api.Id && arrow.Edge.To == removed.Id);
+    }
+
+    [Fact]
+    public async Task Sorts_and_exports_own_costs_with_separate_currency_totals()
+    {
+        var snapshot = await new AzureCliReplay().CaptureAsync(CancellationToken.None);
+        var child = snapshot.Resources.Single(resource => resource.Name == "order-intake");
+        var parent = snapshot.Resources.Single(resource => resource.Id == child.ParentId);
+        var day = new DateOnly(2026, 11, 29);
+        var current = snapshot with
+        {
+            Costs = new CostSummary(day, day,
+            [new ResourceCost(parent.Id, 2.25m, "EUR"), new ResourceCost(parent.Id, 1.25m, "USD"), new ResourceCost(child.Id, 20m, "EUR")])
+        };
+        var index = new TopologyIndex(MapState.Empty with { Snapshot = current }, false, null, null);
+        var inventory = new ExplorerModel(index, new ExplorerOptions { View = ExplorerView.Inventory, Sort = InventorySort.Cost });
+
+        Assert.Equal(new[] { child.Id, parent.Id }, inventory.InventoryResources.Take(2).Select(resource => resource.Id));
+        var parentRow = Assert.Single(inventory.InventoryRows(), row => row[0] == parent.Name);
+        Assert.Equal(new[] { "3.50", "EUR USD" }, parentRow[^2..]);
+        Assert.Equal(23.50m, index.CostAmount(parent.Id));
+    }
+
     private static (TopologyIndex Index, string Lonely, string Plan) LargeIndex(int groups)
     {
         var resources = new List<TopologyResource>();

@@ -14,27 +14,28 @@ internal static class ArchitectureDocumentReader
         ".csv", ".bicep", ".tf", ".mmd", ".puml", ".docx"
     };
 
-    public static async Task<(ArchitectureDocument[] Documents, string? Notice)> ReadAsync(
+    public static async Task<(ArchitectureDocument[] Documents, string? Notice, bool RetryRequired)> ReadAsync(
         string directory, CancellationToken cancellationToken)
     {
         if (!Directory.Exists(directory))
-            return ([], null);
+            return ([], null, false);
 
         var documents = new List<ArchitectureDocument>();
         var skipped = 0;
+        var retryRequired = false;
         var files = Supported(directory);
 
         foreach (var path in files)
         {
             cancellationToken.ThrowIfCancellationRequested();
-            if (documents.Count >= 100 || new FileInfo(path).Length > 256 * 1024)
-            {
-                skipped++;
-                continue;
-            }
-
             try
             {
+                if (documents.Count >= 100 || new FileInfo(path).Length > 256 * 1024)
+                {
+                    skipped++;
+                    continue;
+                }
+
                 var content = Path.GetExtension(path).Equals(".docx", StringComparison.OrdinalIgnoreCase)
                     ? ReadWord(path) : await File.ReadAllTextAsync(path, cancellationToken);
                 if (!string.IsNullOrWhiteSpace(content) && !content.Contains('\0'))
@@ -45,10 +46,11 @@ internal static class ArchitectureDocumentReader
             catch (Exception error) when (error is IOException or InvalidDataException or XmlException or UnauthorizedAccessException)
             {
                 skipped++;
+                retryRequired |= error is IOException or UnauthorizedAccessException;
             }
         }
 
-        return (documents.ToArray(), skipped == 0 ? null : $"{skipped} document(s) skipped. Check format, access and size.");
+        return (documents.ToArray(), skipped == 0 ? null : $"{skipped} document(s) skipped. Check format, access and size.", retryRequired);
     }
 
     // Identifies the supported files by path, size and last write, so unchanged documentation is not read again.

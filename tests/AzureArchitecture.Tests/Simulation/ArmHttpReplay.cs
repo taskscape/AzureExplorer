@@ -18,6 +18,7 @@ internal sealed class ArmHttpReplay(AzureCliReplay replay) : HttpMessageHandler
     public ConcurrentQueue<string> CliRequests { get; } = new();
     // Status codes returned, in order, before the first real answer, to exercise retries.
     public ConcurrentQueue<HttpStatusCode> Failures { get; } = new();
+    public TimeSpan? RetryAfter { get; init; }
 
     public AzureRestTransport CreateTransport() => new(this, ReadCliAsync) { MaxRetryDelay = TimeSpan.FromMilliseconds(20) };
 
@@ -61,7 +62,7 @@ internal sealed class ArmHttpReplay(AzureCliReplay replay) : HttpMessageHandler
             request.Headers.Authorization is not { Scheme: "Bearer", Parameter: "arm-fixture-token" })
             throw new InvalidOperationException("Unexpected Azure Resource Manager request.");
         if (Failures.TryDequeue(out var failure))
-            return new HttpResponseMessage(failure) { Headers = { RetryAfter = new(TimeSpan.FromSeconds(30)) } };
+            return new HttpResponseMessage(failure) { Headers = { RetryAfter = RetryAfter is { } delay ? new(delay) : null } };
 
         var path = Uri.UnescapeDataString(uri.AbsolutePath);
         var query = System.Web.HttpUtility.ParseQueryString(uri.Query);

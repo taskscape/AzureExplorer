@@ -1,3 +1,5 @@
+using System.Net;
+using System.Text.Json;
 using AzureArchitecture.Collector;
 using AzureArchitecture.Tests.Simulation;
 using AzureArchitecture.Topology;
@@ -86,6 +88,73 @@ public sealed class SecurityAndCostTests
     }
 
     [Fact]
+    public async Task Discards_costs_from_a_subscription_when_a_later_page_fails()
+    {
+        var replay = new AzureCliReplay();
+        var collector = new AzureCollector((token, arguments) =>
+        {
+            if (arguments.Any(argument => argument.Contains("$skiptoken=cost-two", StringComparison.Ordinal)))
+                throw new InvalidOperationException("Simulated cost continuation failure.");
+            return replay.ReadAsync(token, arguments);
+        }, 6, new() { Costs = true, ManagementGroup = AzureCliReplay.ManagementGroup });
+
+        var snapshot = await collector.CollectAsync(CancellationToken.None);
+
+        var retained = Assert.Single(snapshot.Costs!.Resources);
+        Assert.EndsWith("/shared-transit-vnet", retained.ResourceId);
+        Assert.Equal(12m, retained.Amount);
+        Assert.Single(snapshot.Notices, notice => notice.StartsWith("Cost data unavailable", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public void Public_ip_exposure_follows_only_recognized_azure_attachments()
+    {
+        var ip = Resource("Microsoft.Network/publicIPAddresses", "ip");
+        var nic = Resource("Microsoft.Network/networkInterfaces", "nic");
+        var configuration = nic with { Id = nic.Id + "/ipConfigurations/ipconfig", Name = "ipconfig",
+            Type = nic.Type + "/ipConfigurations", ParentId = nic.Id };
+        var vm = Resource("Microsoft.Compute/virtualMachines", "vm");
+        var documentedVm = Resource("Microsoft.Compute/virtualMachines", "documented-vm");
+        var dashboard = Resource("Microsoft.Portal/dashboards", "dashboard");
+        var nsg = Resource("Microsoft.Network/networkSecurityGroups", "nsg");
+        var nat = Resource("Microsoft.Network/natGateways", "nat");
+
+        var review = SecurityReview.Analyse([ip, nic, configuration, vm, documentedVm, dashboard, nsg, nat],
+        [
+            Link(configuration, ip, "properties.publicIPAddress.id"),
+            Link(vm, nic, "properties.networkProfile.networkInterfaces[].id"),
+            Link(documentedVm, nic, "properties.networkProfile.networkInterfaces[].id") with { Source = EvidenceSource.Documentation },
+            Link(dashboard, ip, "properties.ipConfigurations[].properties.publicIPAddress.id"),
+            Link(nsg, nic, "properties.networkInterfaces[].id"),
+            Link(nat, ip, "properties.publicIpAddresses[].id")
+        ]);
+
+        Assert.All(new[] { ip, nic, vm }, resource => Assert.Equal(Exposure.Public, review.ExposureOf(resource.Id)));
+        Assert.All(new[] { documentedVm, dashboard, nsg, nat }, resource => Assert.Equal(Exposure.Unknown, review.ExposureOf(resource.Id)));
+    }
+
+    [Theory]
+    [InlineData("""{"vnetConfiguration":{"internal":true}}""", Exposure.Private)]
+    [InlineData("""{"publicNetworkAccess":"Disabled","vnetConfiguration":{"internal":false}}""", Exposure.Private)]
+    [InlineData("""{"publicNetworkAccess":"Enabled"}""", Exposure.Public)]
+    [InlineData("""{"vnetConfiguration":{"internal":false}}""", Exposure.Unknown)]
+    [InlineData(null, Exposure.Unknown)]
+    public void External_container_app_ingress_uses_the_host_environments_network_settings(string? properties, Exposure expected)
+    {
+        var app = Resource("Microsoft.App/containerApps", "app") with
+        {
+            Settings = new SettingSet([new(SettingSet.ExternalIngress, "true")])
+        };
+        using var document = JsonDocument.Parse($$"""{"properties":{{properties ?? "{}"}}}""");
+        var environment = Resource("Microsoft.App/managedEnvironments", "environment") with { Settings = SettingSet.Read(document.RootElement) };
+        var hosting = Link(app, environment, "properties.managedEnvironmentId");
+
+        Assert.Equal(expected, SecurityReview.Analyse([app, environment], [hosting]).ExposureOf(app.Id));
+        Assert.Equal(Exposure.Unknown, SecurityReview.Analyse([app], [hosting]).ExposureOf(app.Id));
+        Assert.Equal(Exposure.Unknown, SecurityReview.Analyse([app, environment], [hosting with { Source = EvidenceSource.Documentation }]).ExposureOf(app.Id));
+    }
+
+    [Fact]
     public async Task Captures_every_enabled_subscription_below_a_management_group()
     {
         var replay = new AzureCliReplay { Options = new() { ManagementGroup = AzureCliReplay.ManagementGroup } };
@@ -120,10 +189,50 @@ public sealed class SecurityAndCostTests
 
     private static TopologyResource Find(AzureSnapshot snapshot, string name) =>
         Assert.Single(snapshot.Resources, resource => resource.Name == name);
+
+    private static TopologyResource Resource(string type, string name) =>
+        new($"/subscriptions/11111111-1111-4111-8111-111111111111/resourceGroups/test/providers/{type}/{name}",
+            name, type, "test", "westeurope", null, null, null);
+
+    private static Connection Link(TopologyResource from, TopologyResource to, string evidence) =>
+        new(from.Id, to.Id, ConnectionKind.Reference, "ARM resource reference", EvidenceSource.Azure, evidence);
 }
 
 public sealed class TransportTests
 {
+    [Fact]
+    public async Task Retries_provider_metadata_on_the_next_read_after_a_failure()
+    {
+        var http = new ArmHttpReplay(new AzureCliReplay());
+        http.Failures.Enqueue(HttpStatusCode.Forbidden);
+        using var transport = http.CreateTransport();
+        await transport.ReadAsync(CancellationToken.None, "account", "list");
+        const string subscription = "11111111-1111-4111-8111-111111111111";
+        var id = $"/subscriptions/{subscription}/resourceGroups/rg-northstar-commerce/providers/Microsoft.Web/sites/order-routing-api";
+        string[] command = ["resource", "show", "--ids", id, "--subscription", subscription];
+
+        await Assert.ThrowsAsync<InvalidOperationException>(() => transport.ReadAsync(CancellationToken.None, command));
+        var resource = await transport.ReadAsync(CancellationToken.None, command);
+
+        Assert.Equal(id, resource.GetProperty("id").GetString(), ignoreCase: true);
+        Assert.Equal(2, http.Requests.Count(request => request.EndsWith("/providers/Microsoft.Web?api-version=2021-04-01", StringComparison.Ordinal)));
+    }
+
+    [Fact]
+    public async Task Does_not_retry_before_the_server_delay_even_when_fallback_backoff_is_shorter()
+    {
+        var http = new ArmHttpReplay(new AzureCliReplay()) { RetryAfter = TimeSpan.FromSeconds(30) };
+        http.Failures.Enqueue(HttpStatusCode.TooManyRequests);
+        using var transport = http.CreateTransport();
+        await transport.ReadAsync(CancellationToken.None, "account", "list");
+        using var deadline = new CancellationTokenSource(TimeSpan.FromMilliseconds(350));
+
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => transport.ReadAsync(deadline.Token,
+            "group", "list", "--subscription", "11111111-1111-4111-8111-111111111111"));
+
+        Assert.Single(http.Requests);
+    }
+
     [Fact]
     public async Task Reads_the_same_snapshot_over_https_with_one_token_and_no_azure_cli_process_per_request()
     {

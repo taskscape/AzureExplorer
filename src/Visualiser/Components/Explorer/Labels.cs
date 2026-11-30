@@ -40,6 +40,7 @@ internal static class Labels
         SettingSet.AllowBlobPublicAccess => "Anonymous blob access",
         SettingSet.LocalAuthentication => "Key-based access",
         SettingSet.ExternalIngress => "External ingress",
+        SettingSet.InternalEnvironment => "Internal load balancer",
         SettingSet.AdminUser => "Admin user",
         SettingSet.PrivateEndpoints => "Private endpoints",
         SettingSet.Zones => "Availability zones",

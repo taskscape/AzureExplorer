@@ -41,12 +41,20 @@ internal sealed class TopologyIndex
         State = state;
         ShowDocumentation = showDocumentation;
         Baseline = baseline;
+        Diff = baseline is not null && state.Snapshot is { } current ? SnapshotDiff.Compare(baseline, current) : null;
+        addedIds = Diff?.Added.Select(resource => resource.Id).ToHashSet(Ids) ?? new HashSet<string>(Ids);
+        changedIds = Diff?.Changed.Select(change => change.After.Id).ToHashSet(Ids) ?? new HashSet<string>(Ids);
+        ghosts = Diff?.Removed.ToDictionary(resource => resource.Id, Ids) ?? new Dictionary<string, TopologyResource>(Ids);
+        RemovedLinks = Diff?.RemovedLinks.Where(link => link.Source == EvidenceSource.Azure).ToHashSet() ?? [];
+
         var overlay = showDocumentation ? state.Documentation : DocumentTopology.Empty;
         DocumentGroups = overlay.Groups.DistinctBy(group => group.Key, Ids).ToDictionary(group => group.Key, Ids);
-        DocumentResources = overlay.Resources.DistinctBy(entry => entry.Resource.Id, Ids).ToDictionary(entry => entry.Resource.Id, Ids);
+        DocumentResources = overlay.Resources.Where(entry => !ghosts.ContainsKey(entry.Resource.Id))
+            .DistinctBy(entry => entry.Resource.Id, Ids).ToDictionary(entry => entry.Resource.Id, Ids);
         var snapshotResources = state.Snapshot?.Resources ?? [];
         Resources = snapshotResources.Select(resource => DocumentResources.GetValueOrDefault(resource.Id)?.Resource ?? resource)
-            .Concat(overlay.Resources.Select(entry => entry.Resource))
+            .Concat(DocumentResources.Values.Select(entry => entry.Resource))
+            .Where(resource => !ghosts.ContainsKey(resource.Id))
             .DistinctBy(resource => resource.Id, Ids).ToArray();
         AzureLinks = state.Snapshot?.Connections.Where(link => link.Source == EvidenceSource.Azure).ToArray() ?? [];
         DocumentLinks = showDocumentation ? state.Documentation.Links : [];
@@ -73,13 +81,6 @@ internal sealed class TopologyIndex
         GroupKeys = defined.Concat(navigable.Select(GroupKey)).Concat(overlay.Groups.Select(group => group.Key))
             .Distinct(Ids).OrderBy(key => ArmScope.TryParseScope(key, out _, out _) ? 0 : 1)
             .ThenBy(SubscriptionLabel, Ids).ThenBy(GroupTitle, Ids).ToArray();
-
-        Diff = baseline is not null && state.Snapshot is { } current ? SnapshotDiff.Compare(baseline, current) : null;
-        addedIds = Diff?.Added.Select(resource => resource.Id).ToHashSet(Ids) ?? new HashSet<string>(Ids);
-        changedIds = Diff?.Changed.Select(change => change.After.Id).ToHashSet(Ids) ?? new HashSet<string>(Ids);
-        ghosts = Diff?.Removed.Where(resource => !byId.ContainsKey(resource.Id)).ToDictionary(resource => resource.Id, Ids)
-            ?? new Dictionary<string, TopologyResource>(Ids);
-        RemovedLinks = Diff?.RemovedLinks.Where(link => link.Source == EvidenceSource.Azure).ToHashSet() ?? [];
 
         Security = state.Snapshot is { } snapshot ? SecurityReview.Analyse(snapshot.Resources, snapshot.Connections) : SecurityReview.Empty;
         exposedAncestors = new HashSet<string>(Ids);
@@ -262,8 +263,9 @@ internal sealed class TopologyIndex
             return new MapNode(key, documented.Name, scope.Length == 0 ? "Documented systems" : scope,
                 "groups", "External group", total, Group: key);
         }
+        var exposed = GroupMembers[key].Any(resource => ExposureOf(resource) == Exposure.Public);
         if (key.StartsWith(TagPrefix, StringComparison.Ordinal))
-            return new MapNode(key, GroupTitle(key), $"Resources tagged {GroupBy}", "tag", "Tag group", total, Group: key);
+            return new MapNode(key, GroupTitle(key), $"Resources tagged {GroupBy}", "tag", "Tag group", total, Group: key, Exposed: exposed);
 
         var subscriptionScope = IsSubscriptionScope(key);
         var location = groupLocations.GetValueOrDefault(key) ?? "";
@@ -272,7 +274,7 @@ internal sealed class TopologyIndex
             subtitle += " · " + subscription;
         return new MapNode(key, GroupTitle(key), subtitle, "groups",
             subscriptionScope ? "Subscription scope" : Ids.Equals(key, ExternalSubscription) ? "Referenced scope" : "Resource group",
-            total, Group: key, Exposed: GroupMembers[key].Any(resource => ExposureOf(resource) == Exposure.Public));
+            total, Group: key, Exposed: exposed);
     }
 
     public MapNode ResourceNode(TopologyResource resource)
@@ -309,6 +311,8 @@ internal sealed class TopologyIndex
 
     // Cost of the resource itself, and of the resource with its child resources.
     public string? OwnCost(string id) => FormatCost(ownCosts.GetValueOrDefault(id));
+    public IReadOnlyDictionary<string, decimal>? OwnCostTotals(string id) => ownCosts.GetValueOrDefault(id);
+    public decimal? OwnCostAmount(string id) => OwnCostTotals(id)?.Values.Sum();
     public string? TotalCost(string id) => FormatCost(totalCosts.GetValueOrDefault(id));
     public decimal CostAmount(string id) => totalCosts.GetValueOrDefault(id)?.Values.Sum() ?? 0;
     public string? GroupCost(string key) => FormatCost(groupCosts.GetValueOrDefault(key));

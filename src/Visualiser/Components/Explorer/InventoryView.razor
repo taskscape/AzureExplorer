@@ -87,8 +87,9 @@
     private RenderFragment Heading(string label, InventorySort sort) => __builder =>
     {
         var active = Model.Options.Sort == sort;
-        <th aria-sort="@(active ? Model.Options.Descending ? "descending" : "ascending" : "none")">
-            <button class="sort-heading" @onclick="() => Sort(sort)">@label<span aria-hidden="true">@(active ? Model.Options.Descending ? " ↓" : " ↑" : "")</span></button>
+        var descending = Model.InventorySortDescending;
+        <th aria-sort="@(active ? descending ? "descending" : "ascending" : "none")">
+            <button class="sort-heading" @onclick="() => Sort(sort)">@label<span aria-hidden="true">@(active ? descending ? " ↓" : " ↑" : "")</span></button>
         </th>
     };
 

@@ -415,6 +415,7 @@ public sealed class AzureCollector(ReadAzureCli read, int parallelism, Collector
             var path = $"/subscriptions/{subscription.Id}/providers/Microsoft.CostManagement/query";
             string? next = $"{path}?api-version={CostQueryVersion}";
             var pages = new HashSet<string>(StringComparer.Ordinal);
+            var subscriptionTotals = new Dictionary<(string Id, string Currency), decimal>();
             try
             {
                 while (next is not null)
@@ -439,7 +440,8 @@ public sealed class AzureCollector(ReadAzureCli read, int parallelism, Collector
                             cells[id].GetString() is not { Length: > 0 } resourceId || !ArmId.TryParse(resourceId, out _))
                             continue;
                         var unit = currency >= 0 && cells[currency].GetString() is { Length: > 0 } value ? value : "";
-                        totals.AddOrUpdate((resourceId.ToLowerInvariant(), unit), cells[cost].GetDecimal(), (_, sum) => sum + cells[cost].GetDecimal());
+                        var key = (resourceId.ToLowerInvariant(), unit);
+                        subscriptionTotals[key] = subscriptionTotals.GetValueOrDefault(key) + cells[cost].GetDecimal();
                     }
 
                     var link = GetString(properties, "nextLink");
@@ -455,7 +457,10 @@ public sealed class AzureCollector(ReadAzureCli read, int parallelism, Collector
             catch (Exception error) when (error is InvalidOperationException or JsonException or FormatException)
             {
                 notices.Add($"Cost data unavailable{In(subscription, multiple)}. Cost Management Reader access is required.");
+                return;
             }
+            foreach (var (key, amount) in subscriptionTotals)
+                totals.AddOrUpdate(key, amount, (_, sum) => sum + amount);
         });
 
         return new CostSummary(from, to, totals.Select(entry => new ResourceCost(entry.Key.Id, Math.Round(entry.Value, 2), entry.Key.Currency))

@@ -62,7 +62,9 @@ internal sealed class ExplorerModel
     public bool IsFullMap => View == ExplorerView.ResourceMap;
     // The overview without an open group or resource shows groups rather than resources.
     public bool GroupLevel => View == ExplorerView.Overview && ScopeGroup is null && ScopeResource is null;
-    public bool Folded => IsFullMap && !Options.ShowChildren && Query.Length == 0;
+    public bool Folded => IsFullMap && !Options.ShowChildren && Query.Length == 0 && !TracingChild;
+
+    private bool TracingChild => Options.Trace != TraceMode.Off && Index.FindAny(Selection)?.ParentId is not null;
 
     // Governance resources stay off the resource map unless asked for, or traced from.
     public bool ShowGovernance => Options.ShowGovernance ||
@@ -224,9 +226,11 @@ internal sealed class ExplorerModel
     {
         var candidates = Index.Diff is null ? Index.Resources : Index.Resources.Concat(Index.Ghosts);
         var showGovernance = ShowGovernance;
+        var traceTarget = TracingChild ? Selection : null;
         var nodes = candidates
             .Where(resource => showGovernance || !Index.IsGovernance(resource))
-            .Where(resource => Matches(resource) || Folded && Options.ExposedOnly && Index.HasExposedChild(resource.Id))
+            .Where(resource => Ids.Equals(resource.Id, traceTarget) || Matches(resource) ||
+                Folded && Options.ExposedOnly && Index.HasExposedChild(resource.Id))
             .Where(resource => !Folded || Index.FindAny(resource.ParentId) is null)
             .OrderBy(Index.GroupKey, Ids).ThenBy(resource => resource.Id, Ids)
             .Select(resource => Index.ResourceNode(resource) is var node && Folded && !node.Exposed && Index.HasExposedChild(resource.Id)
@@ -246,7 +250,7 @@ internal sealed class ExplorerModel
                 .ToList();
         }
 
-        var groupLinks = FilteredLinks().Select(link => (From: Index.Find(link.From), To: Index.Find(link.To)))
+        var groupLinks = FilteredLinks().Select(link => (From: Index.FindAny(link.From), To: Index.FindAny(link.To)))
             .Where(link => link.From is not null && link.To is not null)
             .Select(link => (From: Index.GroupKey(link.From!), To: Index.GroupKey(link.To!))).ToArray();
         var crossGroup = groupLinks.Where(link => !Ids.Equals(link.From, link.To)).ToArray();
@@ -256,7 +260,7 @@ internal sealed class ExplorerModel
         var nodes = keys.Select(Index.GroupNode)
             .OrderBy(node => crossSources.Contains(node.Key) ? 0 : crossTargets.Contains(node.Key) ? 1 : 2)
             .ThenByDescending(node => linkGroups.Contains(node.Key)).ThenBy(node => node.Name, Ids);
-        return (nodes, id => Index.Find(id) is { } resource ? Index.GroupKey(resource) : null);
+        return (nodes, id => Index.FindAny(id) is { } resource ? Index.GroupKey(resource) : null);
     }
 
     private (IEnumerable<MapNode>, Func<string, string?>) GroupChart(string group)
@@ -268,9 +272,12 @@ internal sealed class ExplorerModel
             .SelectMany(link => new[] { link.From, link.To }).Where(id => !partition.ContainsKey(id))
             .Distinct(Ids).Select(Index.FindAny).OfType<TopologyResource>();
         var matchedRoots = members.Where(Matches).Select(resource => partition[resource.Id]).ToHashSet(Ids);
+        var exposedRoots = members.Where(resource => Index.ExposureOf(resource) == Exposure.Public)
+            .Select(resource => partition[resource.Id]).ToHashSet(Ids);
         var nodes = roots.Where(resource => matchedRoots.Contains(resource.Id))
             .OrderBy(resource => resource.Name, Ids).Concat(related.Where(Matches).OrderBy(resource => resource.Name, Ids));
-        return (nodes.Select(Index.ResourceNode), id => partition.GetValueOrDefault(id, id));
+        return (nodes.Select(Index.ResourceNode).Select(node => node.Mark != NodeMark.Removed && exposedRoots.Contains(node.Key)
+            ? node with { Exposed = true } : node), id => partition.GetValueOrDefault(id, id));
     }
 
     private (IEnumerable<MapNode>, Func<string, string?>) ResourceChart(TopologyResource root)
@@ -337,6 +344,8 @@ internal sealed class ExplorerModel
         (Options.SubscriptionFilter is null || Ids.Equals(resource.SubscriptionId, Options.SubscriptionFilter)) &&
         (Options.SourceFilter is null || Index.ResourceSource(resource) == Options.SourceFilter)));
 
+    public bool InventorySortDescending => Options.Descending ^ (Options.Sort is InventorySort.Exposure or InventorySort.Cost or InventorySort.Dependents);
+
     private TopologyResource[] SortInventory(IEnumerable<TopologyResource> resources)
     {
         IComparable Key(TopologyResource resource) => Options.Sort switch
@@ -346,15 +355,13 @@ internal sealed class ExplorerModel
             InventorySort.Location => resource.Location.ToUpperInvariant(),
             InventorySort.Source => Index.ResourceSource(resource),
             InventorySort.Exposure => -(int)Index.ExposureOf(resource),
-            InventorySort.Cost => -(Index.OwnCost(resource.Id) is null ? -1m : OwnAmount(resource.Id)),
+            InventorySort.Cost => -(Index.OwnCostAmount(resource.Id) ?? -1m),
             InventorySort.Dependents => -(Index.IsRoot(resource.Id) ? Index.Dependents(resource.Id) : -1),
             _ => resource.Name.ToUpperInvariant()
         };
         var ordered = Options.Descending ? resources.OrderByDescending(Key) : resources.OrderBy(Key);
         return ordered.ThenBy(resource => resource.Name, Ids).ThenBy(resource => resource.Id, Ids).ToArray();
     }
-
-    private decimal OwnAmount(string id) => Index.Costs?.Resources.Where(cost => Ids.Equals(cost.ResourceId, id)).Sum(cost => cost.Amount) ?? 0;
 
     public string[] TypeValues => Index.Resources.Select(resource => resource.Type).Distinct(Ids).Order(Ids).ToArray();
     public string[] LocationValues => Index.Resources.Select(resource => resource.Location).Where(location => location.Length > 0)
@@ -368,7 +375,7 @@ internal sealed class ExplorerModel
             }
             .Concat(InventoryResources.Select(resource =>
             {
-                var costs = Index.Costs?.Resources.Where(cost => Ids.Equals(cost.ResourceId, resource.Id)).ToArray() ?? [];
+                var costs = Index.OwnCostTotals(resource.Id);
                 return new[]
                 {
                     resource.Name, resource.Type, Index.GroupTitle(Index.GroupKey(resource)), resource.Location,
@@ -377,8 +384,8 @@ internal sealed class ExplorerModel
                     resource.External ? "" : Index.ExposureOf(resource).ToString(),
                     resource.External ? "" : Labels.Resilience(Index.ResilienceOf(resource).Level),
                     Index.IsRoot(resource.Id) ? Index.Dependents(resource.Id).ToString(CultureInfo.InvariantCulture) : "",
-                    costs.Length == 0 ? "" : costs.Sum(cost => cost.Amount).ToString("0.00", CultureInfo.InvariantCulture),
-                    string.Join(" ", costs.Select(cost => cost.Currency).Distinct())
+                    costs?.Values.Sum().ToString("0.00", CultureInfo.InvariantCulture) ?? "",
+                    costs is null ? "" : string.Join(" ", costs.Keys)
                 };
             }));
 }
