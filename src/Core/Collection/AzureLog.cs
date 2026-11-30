@@ -72,6 +72,12 @@ internal static partial class AzureLog
     public static partial void CaptureFailed(ILogger logger, string correlationId, long elapsedMs, string reason, int requests, int retries,
         int throttled, int failed);
 
+    [LoggerMessage(1208, LogLevel.Information, "Trying {Count} read(s) again that failed because of throttling, a timeout or an outage, after {PauseMs} ms.")]
+    public static partial void RetryingReads(ILogger logger, int count, long pauseMs);
+
+    [LoggerMessage(1209, LogLevel.Information, "Read on the second try: {Notice}")]
+    public static partial void ReadRecovered(ILogger logger, string notice);
+
     [LoggerMessage(1205, LogLevel.Warning,
         "Azure Resource Graph is throttled or unavailable ({Reason}). The inventory is not read one resource at a time, which would add load.")]
     public static partial void NoFallbackWhileThrottled(ILogger logger, string reason);

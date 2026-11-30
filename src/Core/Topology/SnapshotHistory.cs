@@ -16,10 +16,13 @@ public static partial class SnapshotHistory
     public static string FolderFor(string snapshotPath) =>
         Path.Combine(Path.GetDirectoryName(Path.GetFullPath(snapshotPath))!, FolderName);
 
+    // A capture that missed parts of Azure because of throttling or an outage isn't archived: the next capture is likely
+    // to read them, and an archived capture with holes would be offered as a baseline. It is still published and
+    // compared, and its gaps keep the comparison from reporting what it missed as removed.
     public static async Task<bool> ArchiveAsync(string snapshotPath, AzureSnapshot snapshot, int keep,
         CancellationToken cancellationToken)
     {
-        if (keep <= 0)
+        if (keep <= 0 || snapshot.Gaps?.Any(gap => gap.Transient) == true)
             return false;
         var fingerprint = Fingerprint(snapshot);
         if (List(snapshotPath).FirstOrDefault() is { } latest && latest.Fingerprint == fingerprint)

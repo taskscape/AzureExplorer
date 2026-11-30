@@ -5,6 +5,23 @@ namespace AzureArchitecture.Visualiser.Components.Explorer;
 // Wording shared by the chart, inspector and report views.
 internal static class Labels
 {
+    // Says what a comparison left out because a capture couldn't read part of Azure.
+    public static string NotCompared(UncomparedChanges uncompared, int security)
+    {
+        var parts = new List<string>();
+        if (uncompared.Resources > 0)
+            parts.Add(Count(uncompared.Resources, "resource", "resources"));
+        if (uncompared.Links > 0)
+            parts.Add(Count(uncompared.Links, "link", "links"));
+        if (security > 0)
+            parts.Add(Count(security, "resource's security", "resources' security"));
+        return parts.Count == 0
+            ? "Some links were matched without their role names, because part of a capture couldn't be read."
+            : $"Not compared: {string.Join(", ", parts)}, because part of a capture couldn't be read. They may not have changed.";
+
+        static string Count(int count, string one, string many) => $"{count} {(count == 1 ? one : many)}";
+    }
+
     public static string Kind(Connection link, bool removed = false) => removed ? "Removed link"
         : link.Source == EvidenceSource.Telemetry ? "Observed calls" : link.Kind switch
     {

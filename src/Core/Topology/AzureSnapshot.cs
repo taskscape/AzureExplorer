@@ -7,9 +7,9 @@ public sealed record AzureSnapshot(
     int Version, DateTimeOffset CapturedAt, SubscriptionInfo[] Subscriptions,
     ResourceGroup[] Groups, TopologyResource[] Resources, Connection[] Connections, string[] Notices,
     CostSummary? Costs = null, AzureRecommendation[]? Recommendations = null, ChangeLog? ChangeLog = null,
-    TelemetryWindow? Telemetry = null)
+    TelemetryWindow? Telemetry = null, CaptureGap[]? Gaps = null)
 {
-    public const int CurrentVersion = 5;
+    public const int CurrentVersion = 6;
     public static JsonSerializerOptions Json { get; } = new(JsonSerializerDefaults.Web)
     {
         WriteIndented = true,
@@ -51,6 +51,7 @@ public sealed record AzureSnapshot(
                 ids.Contains(link.From) && ids.Contains(link.To) && link.Channel is not null && link.Evidence is not null &&
                 (link.Calls is null || link.Calls.Calls >= 0 && link.Calls.Failed >= 0 && link.Calls.Failed <= link.Calls.Calls)) &&
             (Telemetry is null || Telemetry.From <= Telemetry.To && Telemetry.UnmatchedCalls >= 0) &&
+            (Gaps is null || Gaps.All(gap => gap is not null && gap.IsValid())) &&
             Notices.All(notice => notice is not null) &&
             (Costs is null || Costs.Resources is not null && Costs.From <= Costs.To &&
                 Costs.Resources.All(cost => cost is not null && !string.IsNullOrWhiteSpace(cost.ResourceId) && cost.Currency is not null)) &&

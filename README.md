@@ -210,13 +210,19 @@ After documents are analysed, **Documentation drift** compares the documented ar
 
 ## Compare captures
 
-The collector and the visualiser keep each capture whose topology differs from the previous one in a `history` folder beside the snapshot. Captures that change only the capture time, notices or observed calls aren't kept again, and comparisons leave observed calls out, because they come and go with traffic rather than configuration. The newest 100 are kept by default. Change the limit with the collector's `--history` option and the visualiser's `Architecture__HistoryLimit` setting.
+The collector and the visualiser keep each capture whose topology differs from the previous one in a `history` folder beside the snapshot. Captures that change only the capture time, notices or observed calls aren't kept again, nor are captures that missed parts of Azure because of throttling or an outage (see [Parts a capture couldn't read](#parts-a-capture-couldnt-read)), and comparisons leave observed calls out, because they come and go with traffic rather than configuration. The newest 100 are kept by default. Change the limit with the collector's `--history` option and the visualiser's `Architecture__HistoryLimit` setting.
 
 Open **Changes** to compare the current capture with the most recent earlier capture whose topology differs, or choose another capture from **Compare with** or the timeline. The comparison lists resources added, removed or changed (location, SKU, kind, tags or captured settings, such as public network access), and Azure relationships added or removed. The **Capture timeline** lists the newest 30 archived captures with what changed in each.
 
 While a comparison is selected, charts mark resources added since that capture as **New** and changed resources as **Changed**. Removed resources appear as dashed cards marked **Removed**, with their removed links, on the resource map, group charts and resource charts.
 
 **Security changes** lists resources that became or stopped being reachable from the internet, findings that appeared or were resolved and, when both captures include them, Defender and Advisor security recommendations that appeared or were resolved.
+
+### Parts a capture couldn't read
+
+A capture records each part of Azure it couldn't read: one resource's details, a collection such as the role assignments of a subscription or the queues of a Service Bus namespace, the role names, or one source of recommendations. A comparison leaves those parts out instead of reporting what's missing as removed, or what reappears as added. **Changes** and the downloaded report then say how many resources and links weren't compared and why, for example `Not compared: 1 resource, 3 links, because part of a capture couldn't be read.` Everything outside those parts is compared as usual. Security changes also leave out the resources next to an unread part, because a resource's exposure can depend on its subnet, security group or Private Link.
+
+Reads that failed because of throttling, a timeout or an outage are tried once more, 10 seconds after the rest of the capture, and most succeed then. A capture that still misses parts for those reasons is published but not archived, so it is never offered as a baseline. A part that stays unreadable, such as a collection the identity has no access to, is archived with the capture and left out of every comparison that involves it.
 
 With change history collected, each added, removed and changed resource shows who changed it and with which client, such as the Azure portal or Azure CLI, and the inspector shows the same for a marked card. **Azure change history** lists the newest 50 changes made by people and applications. Changes made by the Azure platform itself are left out. Change history covers at most 14 days, so a comparison with an older capture is attributed only in part.
 
