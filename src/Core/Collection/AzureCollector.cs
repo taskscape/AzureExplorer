@@ -219,7 +219,7 @@ public sealed class AzureCollector(ReadAzureCli read, int parallelism, Collector
                         {
                             var apiVersions = await versions.GetOrAdd(provider, key => new Lazy<Task<Dictionary<string, string>>>(
                                 () => ReadProviderVersionsAsync(key, parent.SubscriptionId, cancellationToken))).Value;
-                            if (!apiVersions.TryGetValue(parent.Type[(provider.Length + 1)..] + "/" + collection, out version!))
+                            if (!TryFindApiVersion(apiVersions, parent.Type[(provider.Length + 1)..] + "/" + collection, out version))
                                 throw new InvalidOperationException("No ARM API version available.");
                         }
 
@@ -564,6 +564,20 @@ public sealed class AzureCollector(ReadAzureCli read, int parallelism, Collector
                 result[GetString(type, "resourceType")] = version;
         }
         return result;
+    }
+
+    // Providers don't advertise every child type: Microsoft.Network omits virtualNetworks/subnets, Microsoft.Storage
+    // omits storageAccounts/blobServices/containers and Microsoft.DocumentDB omits databaseAccounts/sqlDatabases.
+    // A child is served with its parent's API versions, so an unadvertised type uses its nearest advertised ancestor.
+    public static bool TryFindApiVersion(IReadOnlyDictionary<string, string> versions, string resourceType, out string version)
+    {
+        for (var type = resourceType; ; type = type[..type.LastIndexOf('/')])
+        {
+            if (versions.TryGetValue(type, out version!))
+                return true;
+            if (!type.Contains('/'))
+                return false;
+        }
     }
 
     private async Task ReadChildrenAsync(TopologyResource parent, string collection, string version,

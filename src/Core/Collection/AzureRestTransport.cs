@@ -96,7 +96,7 @@ public sealed class AzureRestTransport : IDisposable
             versions.TryRemove(new KeyValuePair<string, Lazy<Task<Dictionary<string, string>>>>(provider, lookup));
             throw;
         }
-        if (!available.TryGetValue(resource.Type[(provider.Length + 1)..], out var version))
+        if (!AzureCollector.TryFindApiVersion(available, resource.Type[(provider.Length + 1)..], out var version))
             throw new InvalidOperationException($"No API version available for {resource.Type}.");
         var path = string.Join('/', resource.Id.Split('/').Select(Uri.EscapeDataString));
         return await SendAsync("get", $"{path}?api-version={Uri.EscapeDataString(version)}", null, subscription, cancellationToken);

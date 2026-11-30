@@ -127,6 +127,48 @@ public sealed class CollectorTests
     }
 
     [Fact]
+    public async Task Reads_child_collections_with_the_parent_api_version_when_the_provider_omits_the_child_type()
+    {
+        // Azure's provider metadata lists virtualNetworks and storageAccounts but not virtualNetworks/subnets or
+        // storageAccounts/blobServices/containers, so the advertised child types are removed from the fixture.
+        var replay = new AzureCliReplay();
+        var collector = new AzureCollector(async (token, arguments) =>
+        {
+            var result = await replay.ReadAsync(token, arguments);
+            if (arguments is not ["provider", "show", "--namespace", ("Microsoft.Network" or "Microsoft.Storage") and var provider, ..])
+                return result;
+            var parent = provider == "Microsoft.Network" ? "virtualNetworks" : "storageAccounts";
+            var versions = result.GetProperty("resourceTypes")[0].GetProperty("apiVersions");
+            return JsonSerializer.SerializeToElement(new { resourceTypes = new[] { new { resourceType = parent, apiVersions = versions } } });
+        }, 6);
+
+        var snapshot = await collector.CollectAsync(CancellationToken.None);
+
+        Assert.Equal("Microsoft.Network/virtualNetworks/subnets", Find(snapshot, "snet-apps").Type);
+        Assert.Equal("Microsoft.Network/virtualNetworks/virtualNetworkPeerings", Find(snapshot, "hub-to-shared-transit").Type);
+        Assert.Equal("Microsoft.Storage/storageAccounts/blobServices/containers", Find(snapshot, "dispatch-evidence").Type);
+        Assert.Equal("Microsoft.Storage/storageAccounts/fileServices/shares", Find(snapshot, "warehouse-exports").Type);
+        Assert.DoesNotContain(snapshot.Notices, notice => notice.Contains("Microsoft.Network", StringComparison.Ordinal) ||
+            notice.Contains("Microsoft.Storage", StringComparison.Ordinal));
+        Assert.Contains(replay.Requests, request => request.Contains("/subnets?api-version=2024-05-01", StringComparison.Ordinal));
+    }
+
+    [Theory]
+    [InlineData("virtualNetworks/subnets", "virtualNetworks", true, "2024-05-01")]
+    [InlineData("storageAccounts/blobServices/containers", "storageAccounts/blobServices", true, "2024-05-01")]
+    [InlineData("storageAccounts/blobServices/containers", "storageAccounts", true, "2024-05-01")]
+    [InlineData("servers/databases", "servers/databases", true, "2024-05-01")]
+    [InlineData("virtualNetworks/subnets", "networkInterfaces", false, null)]
+    public void Finds_the_api_version_of_the_nearest_advertised_type(string type, string advertised, bool found, string? version)
+    {
+        var versions = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase) { [advertised] = "2024-05-01" };
+
+        Assert.Equal(found, AzureCollector.TryFindApiVersion(versions, type, out var result));
+        if (found)
+            Assert.Equal(version, result);
+    }
+
+    [Fact]
     public async Task Reads_the_inventory_through_paged_resource_graph_queries_and_reads_only_rows_without_properties()
     {
         var replay = new AzureCliReplay();
