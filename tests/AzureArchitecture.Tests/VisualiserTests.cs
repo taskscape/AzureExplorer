@@ -78,7 +78,7 @@ public sealed class VisualiserTests(BrowserFixture fixture) : IClassFixture<Brow
     {
         await Expect(page.GetByRole(AriaRole.Heading, new() { Name = "Azure topology", Exact = true })).ToBeVisibleAsync();
         var metrics = page.Locator(".metrics");
-        await Expect(metrics.Locator(".metric").Filter(new() { HasText = "Relationships" })).ToContainTextAsync("43");
+        await Expect(metrics.Locator(".metric").Filter(new() { HasText = "Relationships" })).ToContainTextAsync("45");
         await Expect(metrics.Locator(".metric").Filter(new() { HasText = "Source documents" })).ToContainTextAsync("3");
         await Expect(Node("rg-northstar-messaging")).ToBeVisibleAsync();
         await Expect(Node("Warsaw Fulfillment Systems")).ToContainTextAsync("on-premises Warsaw DC");
@@ -107,11 +107,19 @@ public sealed class VisualiserTests(BrowserFixture fixture) : IClassFixture<Brow
     {
         await ShowResourceMapAsync();
         await Expect(Chart.Locator(".map-node")).ToHaveCountAsync(67);
-        await Expect(Chart.Locator("path.edge")).ToHaveCountAsync(43);
+        // Generic ARM references are hidden until requested.
+        await Expect(Chart.Locator("path.edge")).ToHaveCountAsync(41);
+        var reference = Edge("ARM reference", "order-routing-origin", "order-routing-api");
+        await Expect(reference).ToHaveCountAsync(0);
+        await page.GetByRole(AriaRole.Checkbox, new() { Name = "ARM references" }).CheckAsync();
+        await Expect(Chart.Locator("path.edge")).ToHaveCountAsync(45);
+        await Expect(page).ToHaveURLAsync(new Regex(@"[?&]refs=true"));
         await Expect(Edge("Configured data path", "appi-order-routing", "law-northstar-operations"))
             .ToHaveTextAsync("Application telemetry → Log Analytics");
         await Expect(Edge("Azure dependency", "order-routing-api", "asp-northstar-commerce")).ToHaveTextAsync("App Service hosting");
-        await Expect(Edge("ARM reference", "order-routing-origin", "order-routing-api")).ToHaveTextAsync("ARM resource reference");
+        await Expect(Edge("Managed identity access", "id-northstar-commerce", "stnorthstarevidence")).ToHaveTextAsync("Storage Blob Data Contributor");
+        await Expect(Edge("Managed identity access", "fulfillment-worker", "sb-northstar-orders")).ToHaveTextAsync("Azure Service Bus Data Receiver");
+        await Expect(reference).ToHaveTextAsync("ARM resource reference");
         await Expect(Edge("Documented flow", "fulfillment-worker", "fulfillment-db")).ToHaveTextAsync("Committed fulfillment records");
 
         Assert.True(await Chart.EvaluateAsync<bool>("""
@@ -284,10 +292,140 @@ public sealed class VisualiserTests(BrowserFixture fixture) : IClassFixture<Brow
         await Expect(Node("rg-northstar-commerce")).ToBeVisibleAsync();
         await Expect(Node("Continuity Operations")).ToBeVisibleAsync();
 
-        await SnapshotFile.PublishAsync(host.RefreshService.SnapshotPath, snapshot with { Subscription = "Northstar recovered capture" }, timeout.Token);
+        await SnapshotFile.PublishAsync(host.RefreshService.SnapshotPath, snapshot with { Subscriptions = [snapshot.Subscriptions[0] with { Name = "Northstar recovered capture" }] }, timeout.Token);
         await Expect(page.GetByText("Northstar recovered capture", new() { Exact = true })).ToBeVisibleAsync();
         await Expect(page.GetByText("Watching snapshot", new() { Exact = true })).ToBeVisibleAsync();
     }
+
+    [Fact]
+    public async Task Addresses_restore_the_view_and_back_returns_to_the_previous_one()
+    {
+        var worker = Resource("fulfillment-worker");
+        await page.GotoAsync($"{fixture.Host.Address}/?resource={Uri.EscapeDataString(worker.Id)}&select={Uri.EscapeDataString(worker.Id)}");
+        var heading = page.GetByRole(AriaRole.Heading, new() { Name = "fulfillment-worker", Exact = true, Level = 1 });
+        await Expect(heading).ToBeVisibleAsync();
+        await Expect(Inspector.Locator(".inspection h3")).ToHaveTextAsync("fulfillment-worker");
+
+        await ShowResourceMapAsync();
+        await Expect(page).ToHaveURLAsync(new Regex(@"[?&]view=map"));
+        await Expect(page.GetByRole(AriaRole.Heading, new() { Name = "Resource map", Exact = true })).ToBeVisibleAsync();
+        await page.GoBackAsync();
+        await Expect(heading).ToBeVisibleAsync();
+
+        await ShowResourceMapAsync();
+        await Search.FillAsync("dispatch");
+        await Expect(page).ToHaveURLAsync(new Regex(@"[?&]q=dispatch"));
+        await page.ReloadAsync();
+        await Expect(Search).ToHaveValueAsync("dispatch");
+        await Expect(Node("dispatch-evidence")).ToBeVisibleAsync();
+        await Expect(Node("order-routing-api")).ToHaveCountAsync(0);
+    }
+
+    [Fact]
+    public async Task Inspector_shows_allowed_tags_and_opens_resources_in_the_azure_portal_of_the_owning_directory()
+    {
+        await ShowResourceMapAsync();
+        await Node("order-routing-api").ClickAsync();
+        var facts = Inspector.Locator(".facts");
+        await Expect(facts).ToContainTextAsync("application");
+        await Expect(facts).ToContainTextAsync("production");
+        await Expect(facts).Not.ToContainTextAsync("owner");
+        var portal = Inspector.GetByRole(AriaRole.Link, new() { Name = "Open in Azure portal" });
+        await Expect(portal).ToHaveAttributeAsync("href",
+            "https://portal.azure.com/#@77777777-7777-4777-8777-777777777777/resource" + Resource("order-routing-api").Id);
+        await Expect(portal).ToHaveAttributeAsync("rel", "noopener noreferrer");
+
+        await Node("Warehouse Bridge").ClickAsync();
+        await Expect(Inspector.Locator(".inspection h3")).ToHaveTextAsync("Warehouse Bridge");
+        await Expect(portal).ToHaveCountAsync(0);
+    }
+
+    [Fact]
+    public async Task Groups_resources_by_a_tag_using_their_own_parent_or_resource_group_value()
+    {
+        await page.GetByRole(AriaRole.Combobox, new() { Name = "Group by" }).SelectOptionAsync("application");
+        await Expect(page).ToHaveURLAsync(new Regex(@"[?&]by=application"));
+        await Expect(Node("application: orders")).ToBeVisibleAsync();
+        await Expect(Node("application: fulfillment")).ToBeVisibleAsync();
+        await Expect(Node("No application tag")).ToBeVisibleAsync();
+        await Expect(Node("Warsaw Fulfillment Systems")).ToBeVisibleAsync();
+
+        await OpenNodeAsync("application: orders");
+        await Expect(Node("order-routing-api")).ToBeVisibleAsync();
+        await Expect(Node("sb-northstar-orders")).ToContainTextAsync("4 children");
+        // The worker belongs to another tag group and appears as a peer through its access to the namespace.
+        await Expect(Node("fulfillment-worker")).ToContainTextAsync("application: fulfillment");
+        await Expect(Edge("Managed identity access", "fulfillment-worker", "sb-northstar-orders")).ToBeVisibleAsync();
+    }
+
+    [Fact]
+    public async Task Compares_with_an_earlier_capture_and_marks_new_resources_on_the_map()
+    {
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(25));
+        var host = await NavigateToIsolatedHostAsync(timeout.Token);
+        var changes = Sidebar.GetByRole(AriaRole.Button, new() { Name = "Changes" });
+        await Expect(changes).ToContainTextAsync("1");
+        var before = host.RefreshService.Current.Snapshot!;
+        var plan = before.Resources.Single(resource => resource.Name == "asp-northstar-commerce");
+        var api = before.Resources.Single(resource => resource.Name == "order-routing-api");
+        var cache = new TopologyResource(plan.Id.Replace("Microsoft.Web/serverfarms/asp-northstar-commerce", "Microsoft.Cache/redis/orders-cache"),
+            "orders-cache", "Microsoft.Cache/redis", plan.Group, "westeurope", null, null, "Standard");
+        await SnapshotFile.PublishAsync(host.RefreshService.SnapshotPath, before with
+        {
+            CapturedAt = before.CapturedAt.AddMinutes(5),
+            Resources = [.. before.Resources.Select(resource => resource.Id == plan.Id ? resource with { Sku = "P2v3" } : resource), cache],
+            Connections = [.. before.Connections, new Connection(api.Id, cache.Id, ConnectionKind.Dependency, "Session cache", EvidenceSource.Azure,
+                "properties.cache")]
+        }, timeout.Token);
+
+        await Expect(changes).ToContainTextAsync("2");
+        await changes.ClickAsync();
+        var summary = page.GetByLabel("Change summary");
+        await Expect(summary).ToContainTextAsync("1 added");
+        await Expect(summary).ToContainTextAsync("0 removed");
+        await Expect(summary).ToContainTextAsync("1 changed");
+        await Expect(summary).ToContainTextAsync("1 new link(s)");
+        await Expect(page.GetByRole(AriaRole.Table, new() { Name = "Changed resources" })).ToContainTextAsync("SKU P1v3 → P2v3");
+        await Expect(page.GetByRole(AriaRole.Table, new() { Name = "New relationships" })).ToContainTextAsync("order-routing-api → orders-cache");
+
+        await page.GetByRole(AriaRole.Table, new() { Name = "Added resources" }).GetByRole(AriaRole.Button, new() { Name = "orders-cache" }).ClickAsync();
+        await Expect(page.GetByRole(AriaRole.Heading, new() { Name = "orders-cache", Exact = true, Level = 1 })).ToBeVisibleAsync();
+        await Expect(Node("orders-cache")).ToContainTextAsync("New");
+        await Expect(Chart.Locator(".map-node.added")).ToHaveCountAsync(1);
+        await Expect(Edge("Azure dependency", "order-routing-api", "orders-cache")).ToHaveTextAsync("Session cache");
+    }
+
+    [Fact]
+    public async Task Exports_the_chart_as_svg_mermaid_and_drawio_and_the_inventory_as_csv()
+    {
+        await Sidebar.GetByRole(AriaRole.Button, new() { Name = "rg-northstar-messaging" }).ClickAsync();
+        await Expect(Node("sb-northstar-orders")).ToBeVisibleAsync();
+        var files = new Dictionary<string, (string Name, string Text)>();
+        foreach (var format in new[] { "SVG image", "Mermaid", "draw.io" })
+        {
+            await page.Locator(".export-menu summary").ClickAsync();
+            var download = await page.RunAndWaitForDownloadAsync(() =>
+                page.GetByRole(AriaRole.Button, new() { Name = format, Exact = true }).ClickAsync());
+            files[format] = (download.SuggestedFilename, await File.ReadAllTextAsync((await download.PathAsync())!));
+        }
+
+        Assert.Equal("azure-topology-rg-northstar-messaging.svg", files["SVG image"].Name);
+        Assert.Equal("svg", System.Xml.Linq.XDocument.Parse(files["SVG image"].Text).Root!.Name.LocalName);
+        Assert.Contains("sb-northstar-orders", files["SVG image"].Text);
+        Assert.Equal("azure-topology-rg-northstar-messaging.mmd", files["Mermaid"].Name);
+        Assert.StartsWith("flowchart TD", files["Mermaid"].Text);
+        Assert.Contains(System.Xml.Linq.XDocument.Parse(files["draw.io"].Text).Descendants("mxCell"),
+            cell => (string?)cell.Attribute("edge") == "1");
+
+        await Sidebar.GetByRole(AriaRole.Button, new() { Name = "All resources" }).ClickAsync();
+        var csv = await page.RunAndWaitForDownloadAsync(() => page.GetByRole(AriaRole.Button, new() { Name = "Export CSV" }).ClickAsync());
+        var text = await File.ReadAllTextAsync((await csv.PathAsync())!);
+        Assert.StartsWith("Name,Type,Group,Location,Subscription,Source,Tags,ID\r\n", text);
+        Assert.Contains("order-routing-api,Microsoft.Web/sites,rg-northstar-commerce,westeurope,Northstar Distribution | Simulated Azure,Azure inventory,", text);
+    }
+
+    private TopologyResource Resource(string name) =>
+        fixture.Host.RefreshService.Current.Snapshot!.Resources.Single(resource => resource.Name == name);
 
     private async Task NavigateAsync(string address)
     {

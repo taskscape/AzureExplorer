@@ -144,5 +144,11 @@
     "name": "alert-connectivity-change",
     "type": "Microsoft.Insights/activityLogAlerts",
     "location": "westeurope"
+  },
+  {
+    "id": "/subscriptions/22222222-2222-4222-8222-222222222222/resourceGroups/rg-northstar-shared-connectivity/providers/Microsoft.Network/virtualNetworks/shared-transit-vnet",
+    "name": "shared-transit-vnet",
+    "type": "Microsoft.Network/virtualNetworks",
+    "location": "westeurope"
   }
 ]

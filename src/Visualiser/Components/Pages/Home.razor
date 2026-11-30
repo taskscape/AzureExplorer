@@ -2,6 +2,8 @@
 @rendermode @(new InteractiveServerRenderMode(prerender: false))
 @implements IDisposable
 @inject TopologyRefreshService TopologyService
+@inject NavigationManager Navigation
+@inject IJSRuntime Js
 
 <PageTitle>Azure Topology</PageTitle>
 
@@ -11,7 +13,9 @@
         <span>Azure<span class="wordmark-accent">Topology</span></span>
     </a>
     <div class="header-spacer"></div>
-    <span class="header-subscription"><Icon Name="groups" Size="15" /> @(State.Snapshot?.Subscription ?? "Azure subscription")</span>
+    <span class="header-subscription" title="@string.Join(", ", State.Snapshot?.Subscriptions.Select(subscription => subscription.Name) ?? [])">
+        <Icon Name="groups" Size="15" /> @(State.Snapshot?.Title ?? "Azure subscription")
+    </span>
     <span class="status-pill @(State.Snapshot is not null && State.SnapshotNotice is null ? "online" : "")"><i></i>@SnapshotStatus</span>
     <button type="button" class="theme-toggle">
         <span class="light-theme-action"><Icon Name="sun" /><span class="visually-hidden">Switch to light theme</span></span>
@@ -25,26 +29,36 @@
         <button class="nav-item @(ScopeGroup is null && ScopeResource is null && View == ExplorerView.Overview ? "active" : "")" @onclick="ShowOverview"><Icon Name="groups" /> Overview</button>
         <button class="nav-item @(View == ExplorerView.ResourceMap ? "active" : "")" @onclick="ShowResourceMap"><Icon Name="map" /> Resource map</button>
         <button class="nav-item @(Inventory ? "active" : "")" @onclick="ShowInventory"><Icon Name="list" /> All resources <span class="nav-count">@Resources.Length</span></button>
+        <button class="nav-item @(Changes ? "active" : "")" @onclick="ShowChanges"><Icon Name="history" /> Changes <span class="nav-count">@State.History.Length</span></button>
 
-        <div class="sidebar-section">Resource groups <span>@GroupCount</span></div>
+        <div class="sidebar-section">@(GroupBy is null ? "Resource groups" : "Tag groups") <span>@GroupCount</span></div>
         <div class="group-navigation">
-            @foreach (var entry in Groups.Where(group => !Same(group.Name, SubscriptionScope)))
+            @{ string? lastSubscription = null; }
+            @foreach (var key in GroupKeys.Where(key => !IsSubscriptionScope(key)))
             {
-                var count = populatedGroups.GetValueOrDefault(entry.Name);
-                var node = GroupNode(entry);
-                <button @key="entry.Name" class="nav-item group-item @(Same(ScopeGroup, entry.Name) ? "active" : "")"
-                        title="@($"{node.Name} · {node.Subtitle}")" @onclick="() => OpenGroup(entry.Name)">
-                    <Icon Name="groups" Size="15" /><span class="nav-label">@node.Name</span><span class="nav-count">@count</span>
+                var label = SubscriptionLabel(key);
+                if (MultipleSubscriptions && label != lastSubscription)
+                {
+                    lastSubscription = label;
+                    <div class="sidebar-subheading">@(label.Length > 0 ? label : "Other groups")</div>
+                }
+                var node = GroupNode(key);
+                <button @key="key" class="nav-item group-item @(Same(ScopeGroup, key) ? "active" : "")"
+                        title="@($"{node.Name} · {node.Subtitle}")" @onclick="() => OpenGroup(key)">
+                    <Icon Name="@node.Icon" Size="15" /><span class="nav-label">@node.Name</span><span class="nav-count">@populatedGroups.GetValueOrDefault(key)</span>
                 </button>
             }
         </div>
-        @if (populatedGroups.TryGetValue(SubscriptionScope, out var subscriptionResourceCount))
+        @if (GroupKeys.Any(IsSubscriptionScope))
         {
-            <div class="sidebar-section">Subscription</div>
-            <button class="nav-item @(Same(ScopeGroup, SubscriptionScope) ? "active" : "")"
-                    @onclick="() => OpenGroup(SubscriptionScope)">
-                <Icon Name="groups" Size="15" /><span>Subscription scope</span><span class="nav-count">@subscriptionResourceCount</span>
-            </button>
+            <div class="sidebar-section">@(MultipleSubscriptions ? "Subscriptions" : "Subscription")</div>
+            @foreach (var key in GroupKeys.Where(IsSubscriptionScope))
+            {
+                <button @key="key" class="nav-item @(Same(ScopeGroup, key) ? "active" : "")" title="@GroupTitle(key)"
+                        @onclick="() => OpenGroup(key)">
+                    <Icon Name="groups" Size="15" /><span class="nav-label">@(MultipleSubscriptions ? SubscriptionLabel(key) : "Subscription scope")</span><span class="nav-count">@populatedGroups.GetValueOrDefault(key)</span>
+                </button>
+            }
         }
         <div class="sidebar-foot"><Icon Name="clock" Size="15" /><div>Last capture<strong>@(State.Snapshot?.CapturedAt.ToLocalTime().ToString("dd MMM yyyy · HH:mm:ss") ?? "Waiting for Azure")</strong></div></div>
     </aside>
@@ -71,7 +85,7 @@
                 @if (State.Documents.Length > 0)
                 {
                     <button class="action-button secondary" disabled="@(Busy || !TopologyService.ApiConfigured)"
-                            title="@(TopologyService.ApiConfigured ? "Unchanged documents reuse saved results" : "Set OPENAI_API_KEY to enable document analysis")"
+                            title="@(TopologyService.ApiConfigured ? "Unchanged documents reuse saved results" : TopologyService.AnalysisHint)"
                             @onclick="AnalyseDocuments">
                         <Icon Name="spark" Size="17" /> @AnalyseLabel
                     </button>
@@ -96,27 +110,70 @@
 
         <div class="metrics" aria-label="Inventory summary">
             <div class="metric"><span class="metric-icon mint"><Icon Name="resource" Size="20" /></span><div><strong>@Resources.Length</strong><span>Resources</span></div></div>
-            <div class="metric"><span class="metric-icon blue"><Icon Name="groups" Size="20" /></span><div><strong>@GroupCount</strong><span>Resource groups</span></div></div>
+            <div class="metric"><span class="metric-icon blue"><Icon Name="groups" Size="20" /></span><div><strong>@GroupCount</strong><span>@(GroupBy is null ? "Resource groups" : "Tag groups")</span></div></div>
             <div class="metric"><span class="metric-icon purple"><Icon Name="network" Size="20" /></span><div><strong>@RelationshipCount</strong><span>Relationships</span></div></div>
             <div class="metric"><span class="metric-icon amber"><Icon Name="file" Size="20" /></span><div><strong>@State.Documents.Length</strong><span>Source documents</span></div></div>
         </div>
 
         <section class="map-panel" aria-label="Architecture exploration">
             <div class="panel-toolbar">
-                <div class="toolbar-title"><Icon Name="@(Inventory ? "list" : "map")" Size="18" /><strong>@(Inventory ? "Resource inventory" : "Dependency map")</strong></div>
+                <div class="toolbar-title"><Icon Name="@(Inventory ? "list" : Changes ? "history" : "map")" Size="18" /><strong>@(Inventory ? "Resource inventory" : Changes ? "Capture comparison" : "Dependency map")</strong></div>
                 <div class="toolbar-actions">
-                    @if (State.Documents.Length > 0)
+                    @if (!Changes && State.Documents.Length > 0)
                     {
                         <div class="source-picker" role="group" aria-label="Topology sources">
                             <button aria-pressed="@(ShowDocumentation ? "false" : "true")" @onclick="() => SetDocumentation(false)">Azure only</button>
                             <button aria-pressed="@(ShowDocumentation ? "true" : "false")" @onclick="() => SetDocumentation(true)">Azure + documentation</button>
                         </div>
                     }
-                    @if (!Inventory)
+                    @if (!Inventory && !Changes)
                     {
-                        <label class="filter-toggle"><input type="checkbox" @bind="FlowOnly" /><span>Data flow only</span></label>
+                        @if (TagKeys.Length > 0 && ScopeResource is null)
+                        {
+                            <label class="select-control"><Icon Name="tag" Size="14" />
+                                <select aria-label="Group by" @onchange="SetGroupBy">
+                                    <option value="" selected="@(GroupBy is null)">Resource groups</option>
+                                    @foreach (var tag in TagKeys)
+                                    {
+                                        <option value="@tag" selected="@Same(GroupBy, tag)">Tag: @tag</option>
+                                    }
+                                </select>
+                            </label>
+                        }
+                        <label class="filter-toggle"><input type="checkbox" checked="@FlowOnly" @onchange="SetFlowOnly" /><span>Data flow only</span></label>
+                        <label class="filter-toggle"><input type="checkbox" checked="@ShowReferences" @onchange="SetReferences" /><span>ARM references</span></label>
                     }
-                    <label class="search"><Icon Name="search" Size="16" /><input type="search" placeholder="Find resources…" aria-label="Find resources or groups" @bind="Query" @bind:event="oninput" /></label>
+                    @if (Changes)
+                    {
+                        <label class="select-control"><Icon Name="history" Size="14" />
+                            <select aria-label="Compare with" @onchange="SetCompare">
+                                <option value="" selected="@(CompareName is null)">Choose a capture…</option>
+                                @foreach (var entry in State.History)
+                                {
+                                    <option value="@entry.Name" selected="@(entry.Name == CompareName)">@CaptureLabel(entry)</option>
+                                }
+                            </select>
+                        </label>
+                    }
+                    else
+                    {
+                        <label class="search"><Icon Name="search" Size="16" /><input type="search" placeholder="Find resources…" aria-label="Find resources or groups" value="@searchText" @oninput="OnSearchInput" /></label>
+                    }
+                    @if (Inventory && HasTopology)
+                    {
+                        <button class="toolbar-button" @onclick='() => ExportAsync("csv")'><Icon Name="download" Size="14" /> Export CSV</button>
+                    }
+                    else if (!Changes && HasTopology)
+                    {
+                        <details class="export-menu">
+                            <summary><Icon Name="download" Size="14" /> Export</summary>
+                            <div class="export-options" role="group" aria-label="Export formats">
+                                <button @onclick='() => ExportAsync("svg")'>SVG image</button>
+                                <button @onclick='() => ExportAsync("mermaid")'>Mermaid</button>
+                                <button @onclick='() => ExportAsync("drawio")'>draw.io</button>
+                            </div>
+                        </details>
+                    }
                 </div>
             </div>
 
@@ -127,19 +184,104 @@
             }
             else if (Inventory)
             {
+                var showTags = Resources.Any(resource => resource.Tags is not null);
                 <div class="table-wrap">
                     <table class="inventory-table">
-                        <thead><tr><th>Resource</th><th>Type</th><th>Resource group</th><th>Location</th><th>Source</th></tr></thead>
+                        <thead><tr><th>Resource</th><th>Type</th><th>Resource group</th><th>Location</th><th>Source</th>@if (showTags) { <th>Tags</th> }</tr></thead>
                         <tbody>
                         @foreach (var resource in Resources.Where(Matches).OrderBy(resource => resource.Name, Ids))
                         {
                             <tr @key="resource.Id">
                                 <td><button @onclick="() => OpenResource(resource.Id)"><Icon Name="@ResourceIcon.For(resource.Type)" /> @resource.Name</button></td>
-                                <td>@resource.Type</td><td>@GroupTitle(resource.Group)</td><td>@resource.Location</td><td>@ResourceSource(resource)</td>
+                                <td>@resource.Type</td><td>@GroupTitle(GroupKey(resource))</td><td>@resource.Location</td><td>@ResourceSource(resource)</td>
+                                @if (showTags) { <td class="tag-cell">@resource.Tags</td> }
                             </tr>
                         }
                         </tbody>
                     </table>
+                </div>
+            }
+            else if (Changes)
+            {
+                <div class="changes">
+                    @if (State.History.Length == 0)
+                    {
+                        <div class="empty-map"><Icon Name="history" Size="28" /><h2>No earlier captures yet</h2><p>Each capture with a changed topology is kept for comparison.</p></div>
+                    }
+                    else if (CompareName is null)
+                    {
+                        <div class="empty-map"><Icon Name="history" Size="28" /><h2>Choose a capture to compare</h2><p>No earlier capture with a different topology was found.</p></div>
+                    }
+                    else if (baseline is null)
+                    {
+                        <div class="empty-map"><Icon Name="history" Size="28" /><h2>That capture could not be read</h2></div>
+                    }
+                    else if (diff is { } changes)
+                    {
+                        <div class="change-summary" aria-label="Change summary">
+                            <span class="chip added">@changes.Added.Length added</span>
+                            <span class="chip removed">@changes.Removed.Length removed</span>
+                            <span class="chip changed">@changes.Changed.Length changed</span>
+                            <span class="chip added">@changes.AddedLinks.Length new link(s)</span>
+                            <span class="chip removed">@changes.RemovedLinks.Length removed link(s)</span>
+                            <span class="change-baseline">Since @baseline.CapturedAt.ToLocalTime().ToString("dd MMM yyyy · HH:mm:ss")</span>
+                        </div>
+                        @if (changes.IsEmpty)
+                        {
+                            <p class="inspector-hint changes-empty">No resources or Azure relationships changed since this capture.</p>
+                        }
+                        @if (changes.Added.Length > 0)
+                        {
+                            <h3 class="changes-heading">Added resources</h3>
+                            <table class="inventory-table changes-table" aria-label="Added resources">
+                                <tbody>
+                                @foreach (var resource in changes.Added)
+                                {
+                                    <tr><td><button @onclick="() => OpenResource(resource.Id)"><Icon Name="@ResourceIcon.For(resource.Type)" /> @resource.Name</button></td><td>@resource.Type</td><td>@(resource.Group.Length > 0 ? resource.Group : "Subscription scope")</td></tr>
+                                }
+                                </tbody>
+                            </table>
+                        }
+                        @if (changes.Removed.Length > 0)
+                        {
+                            <h3 class="changes-heading">Removed resources</h3>
+                            <table class="inventory-table changes-table" aria-label="Removed resources">
+                                <tbody>
+                                @foreach (var resource in changes.Removed)
+                                {
+                                    <tr><td>@resource.Name</td><td>@resource.Type</td><td>@(resource.Group.Length > 0 ? resource.Group : "Subscription scope")</td></tr>
+                                }
+                                </tbody>
+                            </table>
+                        }
+                        @if (changes.Changed.Length > 0)
+                        {
+                            <h3 class="changes-heading">Changed resources</h3>
+                            <table class="inventory-table changes-table" aria-label="Changed resources">
+                                <tbody>
+                                @foreach (var change in changes.Changed)
+                                {
+                                    <tr><td><button @onclick="() => OpenResource(change.After.Id)"><Icon Name="@ResourceIcon.For(change.After.Type)" /> @change.After.Name</button></td><td>@ChangeText(change)</td></tr>
+                                }
+                                </tbody>
+                            </table>
+                        }
+                        @foreach (var (heading, links) in new[] { ("New relationships", changes.AddedLinks), ("Removed relationships", changes.RemovedLinks) })
+                        {
+                            @if (links.Length > 0)
+                            {
+                                <h3 class="changes-heading">@heading</h3>
+                                <table class="inventory-table changes-table" aria-label="@heading">
+                                    <tbody>
+                                    @foreach (var link in links)
+                                    {
+                                        <tr><td><span class="relation-type @RelationClass(link)">@KindLabel(link)</span></td><td>@link.Channel</td><td>@Name(link.From) → @Name(link.To)</td></tr>
+                                    }
+                                    </tbody>
+                                </table>
+                            }
+                        }
+                    }
                 </div>
             }
             else
@@ -163,7 +305,7 @@
                             <div class="graph-layer" style="width:@(chart.Width)px;height:@(chart.Height)px;transform:scale(@MapLayout.Number(Zoom));">
                                 <svg class="graph-edges" width="@chart.Width" height="@chart.Height" aria-hidden="true">
                                     <defs>
-                                        @foreach (var style in new[] { "dependency", "reference", "flow", "documented" })
+                                        @foreach (var style in new[] { "dependency", "reference", "flow", "documented", "access" })
                                         {
                                             <marker id="@($"arrow-{style}")" class="@style" orient="auto" markerWidth="7" markerHeight="7" refX="5" refY="3">
                                                 <path d="M0,0 L6,3 L0,6" />
@@ -196,12 +338,12 @@
                                 @foreach (var card in chart.Cards)
                                 {
                                     var node = card.Node;
-                                    <div @key="node.Key" class="map-node @(Same(Selection, node.Key) ? "selected" : "")"
+                                    <div @key="node.Key" class="map-node @(Same(Selection, node.Key) ? "selected" : "") @(node.Added ? "added" : "")"
                                          style="left:@(card.Left)px;top:@(card.Top)px;width:@(MapLayout.CardWidth)px;height:@(card.Height)px;">
-                                        <button class="node-select" title="@node.Name" aria-pressed="@Same(Selection, node.Key)" @onclick="() => Selection = node.Key">
+                                        <button class="node-select" title="@node.Name" aria-pressed="@Same(Selection, node.Key)" @onclick="() => Select(node.Key)">
                                             <span class="node-icon @(node.Resource is null ? "mint" : ResourceIcon.For(node.Resource.Type))"><Icon Name="@node.Icon" Size="18" /></span>
                                             <span class="node-copy"><strong>@node.Name</strong><small>@node.Subtitle</small></span>
-                                            <span class="node-foot"><span>@node.Badge</span><span>@node.Meta</span></span>
+                                            <span class="node-foot"><span>@node.Badge</span><span>@(node.Added ? "New" : node.Meta)</span></span>
                                         </button>
                                         @if (node.CanOpen && (node.Group is not null || !Same(ScopeResource, node.Resource?.Id)))
                                         {
@@ -217,14 +359,22 @@
                     <div class="legend">
                         <span><i class="legend-line dependency"></i>Azure dependency</span>
                         <span><i class="legend-line flow"></i>Azure data path</span>
-                        <span><i class="legend-line reference"></i>ARM reference</span>
+                        <span><i class="legend-line access"></i>Identity access</span>
+                        @if (ShowReferences)
+                        {
+                            <span><i class="legend-line reference"></i>ARM reference</span>
+                        }
                         @if (ShowDocumentation && State.Documents.Length > 0)
                         {
                             <span><i class="legend-line documented"></i>Documented link</span>
                         }
+                        @if (baseline is not null)
+                        {
+                            <span><i class="legend-new"></i>New since @baseline.CapturedAt.ToLocalTime().ToString("dd MMM HH:mm")</span>
+                        }
                     </div>
                     <div class="zoom" aria-label="Chart zoom">
-                        <button aria-label="Zoom out" @onclick="() => Zoom = Math.Max(.45, Zoom - .15)"><Icon Name="minus" Size="15" /></button>
+                        <button aria-label="Zoom out" @onclick="() => Zoom = Math.Max(.3, Zoom - .15)"><Icon Name="minus" Size="15" /></button>
                         <span>@($"{Zoom:P0}")</span>
                         <button aria-label="Zoom in" @onclick="() => Zoom = Math.Min(1.8, Zoom + .15)"><Icon Name="plus" Size="15" /></button>
                         <button aria-label="Reset zoom" @onclick="() => Zoom = 1"><Icon Name="fit" Size="15" /></button>
@@ -246,7 +396,11 @@
                 {
                     <dl class="facts">
                         <dt>@(resource.Id.StartsWith('/') ? "ARM type" : "Type")</dt><dd>@resource.Type</dd>
-                        <dt>@(resource.Group.Length == 0 ? "Scope" : "Resource group")</dt><dd>@GroupTitle(resource.Group)</dd>
+                        <dt>@(resource.Group.Length == 0 ? "Scope" : "Resource group")</dt><dd>@GroupTitle(resource.Group.Length == 0 ? GroupKey(resource) : resource.Group)</dd>
+                        @if (MultipleSubscriptions && resource.SubscriptionId.Length > 0)
+                        {
+                            <dt>Subscription</dt><dd>@SubscriptionName(resource.SubscriptionId)</dd>
+                        }
                         <dt>Source</dt><dd>@ResourceSource(resource)</dd>
                         <dt>Location</dt><dd>@(resource.Location.Length > 0 ? resource.Location : "Unavailable")</dd>
                         @if (Find(resource.ParentId) is { } parent)
@@ -255,6 +409,17 @@
                         }
                         @if (resource.Sku is not null) { <dt>SKU</dt><dd>@resource.Sku</dd> }
                         @if (resource.Kind is not null) { <dt>Kind</dt><dd>@resource.Kind</dd> }
+                        @if (resource.Tags is not null)
+                        {
+                            @foreach (var tag in resource.Tags)
+                            {
+                                <dt class="tag-name">@tag.Key</dt><dd>@tag.Value</dd>
+                            }
+                        }
+                        @if (selected.Added)
+                        {
+                            <dt>Change</dt><dd>Added since the compared capture</dd>
+                        }
                     </dl>
                     @if (resource.External && !documentResources.ContainsKey(resource.Id))
                     {
@@ -270,25 +435,30 @@
                 {
                     <button class="detail-action" @onclick="() => OpenNode(selected)">@(selected.Group is null ? "View composition" : "Open resource group")<Icon Name="arrow" Size="15" /></button>
                 }
+                @if (PortalLink(selected.Resource?.Id ?? selected.Group ?? "") is { } portal)
+                {
+                    <a class="detail-action" href="@portal" target="_blank" rel="noopener noreferrer">Open in Azure portal<Icon Name="external" Size="15" /></a>
+                }
             </div>
         }
 
         <section class="inspector-section">
-            <div class="section-title"><h3>Relationships</h3><span>@InspectedLinks.Length</span></div>
-            @if (InspectedLinks.Length == 0)
+            @{ var relationships = InspectedLinks; }
+            <div class="section-title"><h3>Relationships</h3><span>@relationships.Length</span></div>
+            @if (relationships.Length == 0)
             {
                 <p class="inspector-hint">@(Selection is null ? "Select a node to inspect its connections and the evidence behind them." : "No matching relationships for this selection.")</p>
             }
-            @foreach (var link in InspectedLinks)
+            @foreach (var link in relationships)
             {
                 <details class="relation">
                     <summary>
-                        <span class="relation-type @(link.Source == EvidenceSource.Documentation ? "documented" : link.Kind == ConnectionKind.DataFlow ? "flow" : link.Kind == ConnectionKind.Dependency ? "dependency" : "azure")">@KindLabel(link)</span>
+                        <span class="relation-type @RelationClass(link)">@KindLabel(link)</span>
                         <span class="relation-name">@link.Channel</span>
                         <span class="relation-direction">@Find(link.From)?.Name <Icon Name="arrow" Size="12" /> @Find(link.To)?.Name</span>
                     </summary>
                     <div class="relation-body">
-                        <div class="evidence-caption">@(link.Document ?? "Azure configuration")</div>
+                        <div class="evidence-caption">@(link.Document ?? (link.Kind == ConnectionKind.Access ? "Azure role assignment" : "Azure configuration"))</div>
                         <p>@link.Evidence</p>
                         <div class="relation-actions"><button @onclick="() => OpenResource(link.From)">Source <Icon Name="open" Size="12" /></button><button @onclick="() => OpenResource(link.To)">Target <Icon Name="open" Size="12" /></button></div>
                     </div>

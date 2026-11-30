@@ -412,30 +412,6 @@
       }
     ]
   },
-  "/subscriptions/11111111-1111-4111-8111-111111111111/providers/Microsoft.Authorization/roleAssignments?api-version=2022-04-01&$filter=atScope()": {
-    "value": [
-      {
-        "id": "/subscriptions/11111111-1111-4111-8111-111111111111/providers/Microsoft.Authorization/roleAssignments/55555555-5555-4555-8555-555555555555",
-        "type": "Microsoft.Authorization/roleAssignments",
-        "name": "55555555-5555-4555-8555-555555555555",
-        "properties": {
-          "roleDefinitionId": "/subscriptions/11111111-1111-4111-8111-111111111111/providers/Microsoft.Authorization/roleDefinitions/66666666-6666-4666-8666-666666666666",
-          "principalId": "44444444-4444-4444-8444-444444444444",
-          "scope": "/subscriptions/11111111-1111-4111-8111-111111111111"
-        }
-      },
-      {
-        "id": "/subscriptions/33333333-3333-4333-8333-333333333333/providers/Microsoft.Authorization/roleAssignments/55555555-5555-4555-8555-555555555555",
-        "type": "Microsoft.Authorization/roleAssignments",
-        "name": "55555555-5555-4555-8555-555555555555",
-        "properties": {
-          "roleDefinitionId": "/subscriptions/11111111-1111-4111-8111-111111111111/providers/Microsoft.Authorization/roleDefinitions/66666666-6666-4666-8666-666666666666",
-          "principalId": "44444444-4444-4444-8444-444444444444",
-          "scope": "/subscriptions/11111111-1111-4111-8111-111111111111"
-        }
-      }
-    ]
-  },
   "/subscriptions/11111111-1111-4111-8111-111111111111/providers/Microsoft.Authorization/policyAssignments?api-version=2025-03-01&$filter=atExactScope()": {
     "value": [
       {
@@ -481,5 +457,123 @@
         }
       }
     ]
+  },
+  "/subscriptions/22222222-2222-4222-8222-222222222222/resourceGroups/rg-northstar-shared-connectivity/providers/Microsoft.Network/virtualNetworks/shared-transit-vnet/subnets?api-version=2024-05-01": {
+    "value": []
+  },
+  "/subscriptions/22222222-2222-4222-8222-222222222222/resourceGroups/rg-northstar-shared-connectivity/providers/Microsoft.Network/virtualNetworks/shared-transit-vnet/virtualNetworkPeerings?api-version=2024-05-01": {
+    "value": []
+  },
+  "/subscriptions/11111111-1111-4111-8111-111111111111/providers/Microsoft.Authorization/roleAssignments?api-version=2022-04-01": {
+    "value": [
+      {
+        "id": "/subscriptions/11111111-1111-4111-8111-111111111111/providers/Microsoft.Authorization/roleAssignments/55555555-5555-4555-8555-555555555555",
+        "type": "Microsoft.Authorization/roleAssignments",
+        "name": "55555555-5555-4555-8555-555555555555",
+        "properties": {
+          "roleDefinitionId": "/subscriptions/11111111-1111-4111-8111-111111111111/providers/Microsoft.Authorization/roleDefinitions/66666666-6666-4666-8666-666666666666",
+          "principalId": "44444444-4444-4444-8444-444444444444",
+          "scope": "/subscriptions/11111111-1111-4111-8111-111111111111"
+        }
+      },
+      {
+        "id": "/subscriptions/33333333-3333-4333-8333-333333333333/providers/Microsoft.Authorization/roleAssignments/55555555-5555-4555-8555-555555555555",
+        "type": "Microsoft.Authorization/roleAssignments",
+        "name": "55555555-5555-4555-8555-555555555555",
+        "properties": {
+          "roleDefinitionId": "/subscriptions/11111111-1111-4111-8111-111111111111/providers/Microsoft.Authorization/roleDefinitions/66666666-6666-4666-8666-666666666666",
+          "principalId": "44444444-4444-4444-8444-444444444444",
+          "scope": "/subscriptions/11111111-1111-4111-8111-111111111111"
+        }
+      },
+      {
+        "id": "/subscriptions/11111111-1111-4111-8111-111111111111/resourceGroups/rg-northstar-data/providers/Microsoft.Storage/storageAccounts/stnorthstarevidence/providers/Microsoft.Authorization/roleAssignments/bbbbbbbb-0000-4000-8000-000000000001",
+        "type": "Microsoft.Authorization/roleAssignments",
+        "name": "bbbbbbbb-0000-4000-8000-000000000001",
+        "properties": {
+          "roleDefinitionId": "/subscriptions/11111111-1111-4111-8111-111111111111/providers/Microsoft.Authorization/roleDefinitions/ba92f5b4-2d11-453d-a403-e96b0029c9fe",
+          "principalId": "aaaaaaaa-0000-4000-8000-000000000001",
+          "principalType": "ServicePrincipal",
+          "scope": "/subscriptions/11111111-1111-4111-8111-111111111111/resourceGroups/rg-northstar-data/providers/Microsoft.Storage/storageAccounts/stnorthstarevidence"
+        }
+      },
+      {
+        "id": "/subscriptions/11111111-1111-4111-8111-111111111111/resourceGroups/rg-northstar-messaging/providers/Microsoft.ServiceBus/namespaces/sb-northstar-orders/providers/Microsoft.Authorization/roleAssignments/bbbbbbbb-0000-4000-8000-000000000002",
+        "type": "Microsoft.Authorization/roleAssignments",
+        "name": "bbbbbbbb-0000-4000-8000-000000000002",
+        "properties": {
+          "roleDefinitionId": "/subscriptions/11111111-1111-4111-8111-111111111111/providers/Microsoft.Authorization/roleDefinitions/4f6d3b9b-027b-4f4c-9142-0e5a2a2247e0",
+          "principalId": "aaaaaaaa-0000-4000-8000-000000000002",
+          "principalType": "ServicePrincipal",
+          "scope": "/subscriptions/11111111-1111-4111-8111-111111111111/resourceGroups/rg-northstar-messaging/providers/Microsoft.ServiceBus/namespaces/sb-northstar-orders"
+        }
+      },
+      {
+        "id": "/subscriptions/11111111-1111-4111-8111-111111111111/resourceGroups/rg-northstar-data/providers/Microsoft.Authorization/roleAssignments/bbbbbbbb-0000-4000-8000-000000000003",
+        "type": "Microsoft.Authorization/roleAssignments",
+        "name": "bbbbbbbb-0000-4000-8000-000000000003",
+        "properties": {
+          "roleDefinitionId": "/subscriptions/11111111-1111-4111-8111-111111111111/providers/Microsoft.Authorization/roleDefinitions/acdd72a7-3385-48ef-bd42-f606fba81ae7",
+          "principalId": "aaaaaaaa-0000-4000-8000-000000000001",
+          "principalType": "ServicePrincipal",
+          "scope": "/subscriptions/11111111-1111-4111-8111-111111111111/resourceGroups/rg-northstar-data"
+        }
+      }
+    ]
+  },
+  "/subscriptions/11111111-1111-4111-8111-111111111111/providers/Microsoft.Authorization/roleDefinitions?api-version=2022-04-01": {
+    "value": [
+      {
+        "id": "/subscriptions/11111111-1111-4111-8111-111111111111/providers/Microsoft.Authorization/roleDefinitions/66666666-6666-4666-8666-666666666666",
+        "name": "66666666-6666-4666-8666-666666666666",
+        "type": "Microsoft.Authorization/roleDefinitions",
+        "properties": {
+          "roleName": "Contributor",
+          "type": "BuiltInRole"
+        }
+      },
+      {
+        "id": "/subscriptions/11111111-1111-4111-8111-111111111111/providers/Microsoft.Authorization/roleDefinitions/ba92f5b4-2d11-453d-a403-e96b0029c9fe",
+        "name": "ba92f5b4-2d11-453d-a403-e96b0029c9fe",
+        "type": "Microsoft.Authorization/roleDefinitions",
+        "properties": {
+          "roleName": "Storage Blob Data Contributor",
+          "type": "BuiltInRole"
+        }
+      },
+      {
+        "id": "/subscriptions/11111111-1111-4111-8111-111111111111/providers/Microsoft.Authorization/roleDefinitions/4f6d3b9b-027b-4f4c-9142-0e5a2a2247e0",
+        "name": "4f6d3b9b-027b-4f4c-9142-0e5a2a2247e0",
+        "type": "Microsoft.Authorization/roleDefinitions",
+        "properties": {
+          "roleName": "Azure Service Bus Data Receiver",
+          "type": "BuiltInRole"
+        }
+      },
+      {
+        "id": "/subscriptions/11111111-1111-4111-8111-111111111111/providers/Microsoft.Authorization/roleDefinitions/acdd72a7-3385-48ef-bd42-f606fba81ae7",
+        "name": "acdd72a7-3385-48ef-bd42-f606fba81ae7",
+        "type": "Microsoft.Authorization/roleDefinitions",
+        "properties": {
+          "roleName": "Reader",
+          "type": "BuiltInRole"
+        }
+      }
+    ]
+  },
+  "/subscriptions/22222222-2222-4222-8222-222222222222/providers/Microsoft.Authorization/policyAssignments?api-version=2025-03-01&$filter=atExactScope()": {
+    "value": []
+  },
+  "/subscriptions/22222222-2222-4222-8222-222222222222/providers/Microsoft.Consumption/budgets?api-version=2024-08-01": {
+    "value": []
+  },
+  "/subscriptions/22222222-2222-4222-8222-222222222222/providers/Microsoft.Insights/diagnosticSettings?api-version=2021-05-01-preview": {
+    "value": []
+  },
+  "/subscriptions/22222222-2222-4222-8222-222222222222/providers/Microsoft.Authorization/roleAssignments?api-version=2022-04-01": {
+    "value": []
+  },
+  "/subscriptions/22222222-2222-4222-8222-222222222222/providers/Microsoft.Authorization/roleDefinitions?api-version=2022-04-01": {
+    "value": []
   }
 }

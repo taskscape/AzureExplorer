@@ -4,6 +4,102 @@ using AzureArchitecture.Topology;
 
 namespace AzureArchitecture.Tests;
 
+public sealed class SnapshotHistoryTests
+{
+    [Fact]
+    public async Task Upgrades_a_version_one_capture_and_rejects_unknown_versions()
+    {
+        using var directory = new TemporaryDirectory();
+        var snapshot = await new AzureCliReplay().CaptureAsync(CancellationToken.None);
+        var subscription = snapshot.Subscriptions[0].Id;
+        var legacy = JsonSerializer.SerializeToNode(snapshot, AzureSnapshot.Json)!.AsObject();
+        legacy["version"] = 1;
+        legacy.Remove("subscriptions");
+        legacy["subscription"] = "Northstar version one";
+        legacy["subscriptionId"] = subscription;
+        foreach (var group in legacy["groups"]!.AsArray())
+        {
+            group!.AsObject().Remove("subscriptionId");
+            group.AsObject().Remove("tags");
+        }
+        var path = Path.Combine(directory.Path, "snapshot.json");
+        await File.WriteAllTextAsync(path, legacy.ToJsonString());
+
+        var upgraded = await SnapshotFile.ReadAsync(path, CancellationToken.None);
+
+        Assert.Equal(new SubscriptionInfo(subscription, "Northstar version one"), Assert.Single(upgraded.Subscriptions));
+        Assert.All(upgraded.Groups, group => Assert.Equal(subscription, group.SubscriptionId));
+        Assert.Equal(snapshot.Resources, upgraded.Resources);
+        Assert.Equal(snapshot.Connections, upgraded.Connections);
+
+        legacy["version"] = 3;
+        await File.WriteAllTextAsync(path, legacy.ToJsonString());
+        await Assert.ThrowsAsync<InvalidDataException>(() => SnapshotFile.ReadAsync(path, CancellationToken.None));
+    }
+
+    [Fact]
+    public async Task Archives_each_changed_topology_once_and_keeps_only_the_newest_captures()
+    {
+        using var directory = new TemporaryDirectory();
+        var path = Path.Combine(directory.Path, "snapshot.json");
+        var first = await new AzureCliReplay().CaptureAsync(CancellationToken.None);
+        var second = Change(first, 2, resource => resource with { Sku = "P2v3" });
+        var third = Change(second, 3, resource => resource with { Location = "northeurope" });
+
+        Assert.True(await SnapshotHistory.ArchiveAsync(path, first, 2, CancellationToken.None));
+        Assert.False(await SnapshotHistory.ArchiveAsync(path, first with
+        {
+            CapturedAt = first.CapturedAt.AddMinutes(1), Notices = ["Only a notice changed."]
+        }, 2, CancellationToken.None));
+        Assert.True(await SnapshotHistory.ArchiveAsync(path, second, 2, CancellationToken.None));
+        Assert.True(await SnapshotHistory.ArchiveAsync(path, third, 2, CancellationToken.None));
+        Assert.False(await SnapshotHistory.ArchiveAsync(path, Change(third, 4, resource => resource with { Sku = "P3v3" }), 0,
+            CancellationToken.None));
+
+        var entries = SnapshotHistory.List(path);
+        Assert.Equal([SnapshotHistory.Fingerprint(third), SnapshotHistory.Fingerprint(second)], entries.Select(entry => entry.Fingerprint));
+        Assert.Equal(2, Directory.EnumerateFiles(SnapshotHistory.FolderFor(path)).Count());
+        Assert.Equal(second.Resources, (await SnapshotHistory.ReadAsync(path, entries[1].Name, CancellationToken.None)).Resources);
+        await Assert.ThrowsAsync<InvalidDataException>(() => SnapshotHistory.ReadAsync(path, "../snapshot.json", CancellationToken.None));
+
+        static AzureSnapshot Change(AzureSnapshot snapshot, int minutes, Func<TopologyResource, TopologyResource> change) => snapshot with
+        {
+            CapturedAt = snapshot.CapturedAt.AddMinutes(minutes),
+            Resources = snapshot.Resources.Select(resource => resource.Name == "asp-northstar-commerce" ? change(resource) : resource).ToArray()
+        };
+    }
+
+    [Fact]
+    public async Task Compares_captures_by_resource_identity_settings_and_azure_relationships()
+    {
+        var before = await new AzureCliReplay().CaptureAsync(CancellationToken.None);
+        var plan = Assert.Single(before.Resources, resource => resource.Name == "asp-northstar-commerce");
+        var removed = Assert.Single(before.Resources, resource => resource.Name == "rt-to-northstar-hub");
+        var api = Assert.Single(before.Resources, resource => resource.Name == "order-routing-api");
+        var added = new TopologyResource(plan.Id.Replace("Microsoft.Web/serverfarms/asp-northstar-commerce", "Microsoft.Cache/redis/orders-cache"),
+            "orders-cache", "Microsoft.Cache/redis", plan.Group, "westeurope", null, null, "Standard");
+        var cacheLink = new Connection(api.Id, added.Id, ConnectionKind.Dependency, "Session cache", EvidenceSource.Azure, "properties.cache");
+        var after = before with
+        {
+            Resources = [.. before.Resources.Where(resource => resource.Id != removed.Id)
+                .Select(resource => resource.Id == plan.Id ? resource with { Sku = "P2v3" } : resource), added],
+            Connections = [.. before.Connections.Where(link => link.From != removed.Id && link.To != removed.Id), cacheLink]
+        };
+
+        var diff = SnapshotDiff.Compare(before, after);
+
+        Assert.Equal([added], diff.Added);
+        Assert.Equal([removed], diff.Removed);
+        var change = Assert.Single(diff.Changed);
+        Assert.Equal(["SKU"], change.Fields);
+        Assert.Equal(("P1v3", "P2v3"), (change.Before.Sku, change.After.Sku));
+        Assert.Equal([cacheLink], diff.AddedLinks);
+        Assert.NotEmpty(diff.RemovedLinks);
+        Assert.All(diff.RemovedLinks, link => Assert.True(link.From == removed.Id || link.To == removed.Id));
+        Assert.True(SnapshotDiff.Compare(after, after).IsEmpty);
+    }
+}
+
 public sealed class SnapshotTests
 {
     private const string Subscription = "/subscriptions/11111111-1111-4111-8111-111111111111";
@@ -43,7 +139,7 @@ public sealed class SnapshotTests
         using var cancelled = new CancellationTokenSource();
         cancelled.Cancel();
         await Assert.ThrowsAnyAsync<OperationCanceledException>(() => SnapshotFile.PublishAsync(path,
-            snapshot with { Subscription = "Should not be published" }, cancelled.Token));
+            snapshot with { Subscriptions = [snapshot.Subscriptions[0] with { Name = "Should not be published" }] }, cancelled.Token));
         Assert.Equal(first, await File.ReadAllTextAsync(path));
         Assert.Equal(path, Assert.Single(Directory.EnumerateFiles(Path.GetDirectoryName(path)!)));
 

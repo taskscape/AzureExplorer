@@ -2,15 +2,21 @@ using System.Text.Json;
 using AzureArchitecture.Collector;
 using AzureArchitecture.Topology;
 
+const string Usage = "Usage: Collector [--output <snapshot.json>] [--watch <seconds>] [--parallelism <1–16>]\n" +
+    "                 [--subscription <id or name>]... [--tag-keys <key,key|*|none>] [--history <0–10000>]";
+
 if (args.Contains("--help") || args.Contains("-h"))
 {
-    Console.WriteLine("Usage: Collector [--output <snapshot.json>] [--watch <seconds>] [--parallelism <1–16>]");
+    Console.WriteLine(Usage);
     return 0;
 }
 
 var output = Path.Combine("data", "snapshot.json");
 var interval = 0;
 var parallelism = 6;
+var history = 100;
+var subscriptions = new List<string>();
+var tags = TagFilter.Default;
 for (var index = 0; index < args.Length; index += 2)
 {
     if (index + 1 < args.Length)
@@ -21,6 +27,9 @@ for (var index = 0; index < args.Length; index += 2)
             case "--output" when !string.IsNullOrWhiteSpace(value): output = value; continue;
             case "--watch" when int.TryParse(value, out interval) && interval >= 15: continue;
             case "--parallelism" when int.TryParse(value, out parallelism) && parallelism is >= 1 and <= 16: continue;
+            case "--history" when int.TryParse(value, out history) && history is >= 0 and <= 10_000: continue;
+            case "--subscription" when !string.IsNullOrWhiteSpace(value): subscriptions.Add(value); continue;
+            case "--tag-keys" when !string.IsNullOrWhiteSpace(value): tags = TagFilter.Parse(value); continue;
         }
     }
 
@@ -38,16 +47,18 @@ Console.CancelKeyPress += (_, eventArgs) =>
 try
 {
     output = Path.GetFullPath(output);
-    var collector = new AzureCollector(new AzureCli(), parallelism);
+    var collector = new AzureCollector(new AzureCli(), parallelism, new CollectorOptions { Subscriptions = subscriptions, Tags = tags });
     do
     {
         try
         {
             var snapshot = await collector.CollectAsync(stopping.Token);
             await SnapshotFile.PublishAsync(output, snapshot, stopping.Token);
+            var archived = await SnapshotHistory.ArchiveAsync(output, snapshot, history, stopping.Token);
 
             Console.WriteLine($"[{snapshot.CapturedAt:u}] {snapshot.Resources.Count(r => !r.External)} resources, " +
-                $"{snapshot.Groups.Length} resource groups, {snapshot.Connections.Length} Azure links. Saved {output}");
+                $"{snapshot.Groups.Length} resource groups, {snapshot.Connections.Length} Azure links in " +
+                $"{snapshot.Subscriptions.Length} subscription(s). Saved {output}{(archived ? " and archived a changed topology" : "")}.");
             foreach (var notice in snapshot.Notices)
                 Console.Error.WriteLine(notice);
         }

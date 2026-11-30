@@ -5,16 +5,28 @@ using AzureArchitecture.Topology;
 
 namespace AzureArchitecture.Collector;
 
-internal delegate Task<JsonElement> ReadAzureCli(CancellationToken cancellationToken, params string[] arguments);
+public delegate Task<JsonElement> ReadAzureCli(CancellationToken cancellationToken, params string[] arguments);
 
-internal sealed class AzureCollector(ReadAzureCli read, int parallelism)
+public sealed record CollectorOptions
 {
-    public AzureCollector(AzureCli cli, int parallelism) : this(cli.ReadAsync, parallelism) { }
+    // Subscription IDs or names known to Azure CLI. An empty list selects the Azure CLI default subscription.
+    public IReadOnlyList<string> Subscriptions { get; init; } = [];
+    public TagFilter Tags { get; init; } = TagFilter.Default;
+}
 
+public sealed class AzureCollector(ReadAzureCli read, int parallelism, CollectorOptions? options = null)
+{
+    public AzureCollector(AzureCli cli, int parallelism, CollectorOptions? options = null) : this(cli.ReadAsync, parallelism, options) { }
+
+    public const string ResourceGraphPath = "/providers/Microsoft.ResourceGraph/resources?api-version=2024-04-01";
+    public const string ResourceGraphQuery =
+        "resources | project id, name, type, location, kind, sku, identity, managedBy, tags, properties | order by id asc";
+    private const string RoleAssignments = "Microsoft.Authorization/roleAssignments";
     private static readonly StringComparer Ids = StringComparer.OrdinalIgnoreCase;
     private static readonly (string Type, string Version, string? Filter)[] SubscriptionCollections =
     [
-        ("Microsoft.Authorization/roleAssignments", "2022-04-01", "atScope()"),
+        // Unfiltered, so assignments at resource scopes are available for managed identity access links.
+        (RoleAssignments, "2022-04-01", null),
         ("Microsoft.Authorization/policyAssignments", "2025-03-01", "atExactScope()"),
         ("Microsoft.Consumption/budgets", "2024-08-01", null),
         ("Microsoft.Insights/diagnosticSettings", "2021-05-01-preview", null)
@@ -46,39 +58,46 @@ internal sealed class AzureCollector(ReadAzureCli read, int parallelism)
             ["Microsoft.App/containerApps"] = ["revisions"]
         };
 
+    private readonly CollectorOptions settings = options ?? new CollectorOptions();
+
     public async Task<AzureSnapshot> CollectAsync(CancellationToken cancellationToken)
     {
-        var account = await read(cancellationToken, "account", "show");
-        var subscriptionId = GetString(account, "id");
-        if (!Guid.TryParse(subscriptionId, out _))
-            throw new InvalidOperationException("Azure CLI did not report a default subscription ID.");
-
-        var groupsTask = read(cancellationToken, "group", "list", "--subscription", subscriptionId);
-        var inventoryTask = read(cancellationToken, "resource", "list", "--subscription", subscriptionId);
-        await Task.WhenAll(groupsTask, inventoryTask);
-
-        var groups = (await groupsTask).EnumerateArray()
-            .Select(group => new ResourceGroup(GetString(group, "name"), GetString(group, "location")))
-            .OrderBy(group => group.Name, Ids).ToArray();
-        var inventory = (await inventoryTask).EnumerateArray().ToArray();
-        var details = new ConcurrentDictionary<string, JsonElement>(Ids);
+        var subscriptions = SelectSubscriptions(await read(cancellationToken, "account", "list"));
+        var multiple = subscriptions.Length > 1;
         var notices = new ConcurrentBag<string>();
-        var versions = new ConcurrentDictionary<string, Lazy<Task<Dictionary<string, string>>>>(Ids);
-        var alerts = new ConcurrentDictionary<string, Lazy<Task<Dictionary<string, JsonElement>>>>(Ids);
         var options = new ParallelOptions { MaxDegreeOfParallelism = parallelism, CancellationToken = cancellationToken };
 
-        await Parallel.ForEachAsync(inventory, options, async (item, token) =>
+        var groupsTask = Task.WhenAll(subscriptions.Select(async subscription =>
+            (await read(cancellationToken, "group", "list", "--subscription", subscription.Id)).EnumerateArray()
+                .Select(group => new ResourceGroup(GetString(group, "name"), GetString(group, "location"), subscription.Id,
+                    TagSet.From(Value(group, "tags"), settings.Tags))).ToArray()));
+        var inventoryTask = ReadInventoryAsync(subscriptions, notices, cancellationToken);
+        await Task.WhenAll(groupsTask, inventoryTask);
+
+        var groups = (await groupsTask).SelectMany(list => list)
+            .OrderBy(group => group.Name, Ids).ThenBy(group => group.SubscriptionId, Ids).ToArray();
+        var details = new ConcurrentDictionary<string, JsonElement>(Ids);
+        var versions = new ConcurrentDictionary<string, Lazy<Task<Dictionary<string, string>>>>(Ids);
+        var alerts = new ConcurrentDictionary<string, Lazy<Task<Dictionary<string, JsonElement>>>>(Ids);
+
+        await Parallel.ForEachAsync(await inventoryTask, options, async (item, token) =>
         {
-            if (!TryResource(item, out var resource))
+            if (!TryResource(item, TagFilter.None, out var resource))
             {
                 notices.Add("Azure returned a resource with an unsupported identifier.");
                 return;
             }
+            // Resource Graph rows carry provider properties. Rows without them are read individually.
+            if (Value(item, "properties").ValueKind == JsonValueKind.Object)
+            {
+                details[resource.Id] = item;
+                return;
+            }
 
+            var subscription = resource.SubscriptionId;
             try
             {
-                details[resource.Id] = await read(token, "resource", "show", "--ids", resource.Id,
-                    "--subscription", subscriptionId);
+                details[resource.Id] = await read(token, "resource", "show", "--ids", resource.Id, "--subscription", subscription);
             }
             catch (InvalidOperationException)
             {
@@ -86,7 +105,7 @@ internal sealed class AzureCollector(ReadAzureCli read, int parallelism)
                 {
                     var scope = resource.Id[..resource.Id.LastIndexOf("/providers/", StringComparison.OrdinalIgnoreCase)];
                     var inScope = await alerts.GetOrAdd(scope, key => new Lazy<Task<Dictionary<string, JsonElement>>>(
-                        () => ReadAlertsAsync(key, subscriptionId, cancellationToken))).Value;
+                        () => ReadAlertsAsync(key, subscription, cancellationToken))).Value;
                     if (inScope.TryGetValue(resource.Id, out var listedAlert))
                     {
                         details[resource.Id] = listedAlert;
@@ -98,30 +117,54 @@ internal sealed class AzureCollector(ReadAzureCli read, int parallelism)
             }
         });
 
-        await Parallel.ForEachAsync(SubscriptionCollections, options, async (collection, token) =>
+        var assignments = new ConcurrentBag<JsonElement>();
+        var collections = subscriptions.SelectMany(subscription =>
+            SubscriptionCollections.Select(collection => (Subscription: subscription, Collection: collection)));
+        await Parallel.ForEachAsync(collections, options, async (entry, token) =>
         {
-            var path = $"/subscriptions/{subscriptionId}/providers/{collection.Type}";
+            var (subscription, collection) = entry;
+            var path = $"/subscriptions/{subscription.Id}/providers/{collection.Type}";
             var prefix = path + "/";
             try
             {
-                await foreach (var item in ReadCollectionAsync(path, collection.Version, subscriptionId, token, collection.Filter))
+                await foreach (var item in ReadCollectionAsync(path, collection.Version, subscription.Id, token, collection.Filter))
                 {
-                    // Authorization endpoints can return inherited assignments. The ID identifies the owning scope.
-                    if (TryResource(item, out var resource) && resource.Id.StartsWith(prefix, StringComparison.OrdinalIgnoreCase) &&
+                    if (collection.Type == RoleAssignments)
+                        assignments.Add(item);
+                    // Authorization endpoints return assignments at other scopes too. The ID identifies the owning scope.
+                    if (TryResource(item, TagFilter.None, out var resource) && resource.Id.StartsWith(prefix, StringComparison.OrdinalIgnoreCase) &&
                         resource.Id.AsSpan(prefix.Length).IndexOf('/') < 0)
                         details[resource.Id] = item;
                 }
             }
             catch (InvalidOperationException)
             {
-                notices.Add($"Subscription-scope collection unavailable or incomplete for {collection.Type}.");
+                notices.Add($"Subscription-scope collection unavailable or incomplete for {collection.Type}{In(subscription, multiple)}.");
             }
         });
+
+        var roleNames = new ConcurrentDictionary<string, string>(Ids);
+        if (!assignments.IsEmpty)
+        {
+            await Parallel.ForEachAsync(subscriptions, options, async (subscription, token) =>
+            {
+                try
+                {
+                    await foreach (var role in ReadCollectionAsync($"/subscriptions/{subscription.Id}/providers/Microsoft.Authorization/roleDefinitions",
+                        "2022-04-01", subscription.Id, token))
+                        roleNames.TryAdd(GetString(role, "name"), GetString(Value(role, "properties"), "roleName"));
+                }
+                catch (InvalidOperationException)
+                {
+                    notices.Add($"Role definitions unavailable{In(subscription, multiple)}. Access links use a generic label.");
+                }
+            });
+        }
 
         var expanded = new HashSet<string>(Ids);
         while (true)
         {
-            var pending = details.Values.Select(item => TryResource(item, out var resource) ? resource : null)
+            var pending = details.Values.Select(item => TryResource(item, TagFilter.None, out var resource) ? resource : null)
                 .OfType<TopologyResource>().Where(r => ChildCollections.ContainsKey(r.Type) && expanded.Add(r.Id)).ToArray();
             if (pending.Length == 0)
                 break;
@@ -142,12 +185,12 @@ internal sealed class AzureCollector(ReadAzureCli read, int parallelism)
                         else
                         {
                             var apiVersions = await versions.GetOrAdd(provider, key => new Lazy<Task<Dictionary<string, string>>>(
-                                () => ReadProviderVersionsAsync(key, subscriptionId, cancellationToken))).Value;
+                                () => ReadProviderVersionsAsync(key, parent.SubscriptionId, cancellationToken))).Value;
                             if (!apiVersions.TryGetValue(parent.Type[(provider.Length + 1)..] + "/" + collection, out version!))
                                 throw new InvalidOperationException("No ARM API version available.");
                         }
 
-                        await ReadChildrenAsync(parent, collection, version, subscriptionId, details, token);
+                        await ReadChildrenAsync(parent, collection, version, details, token);
                     }
                     catch (Exception error) when (error is InvalidOperationException or JsonException)
                     {
@@ -157,7 +200,83 @@ internal sealed class AzureCollector(ReadAzureCli read, int parallelism)
             });
         }
 
-        return Project(GetString(account, "name"), subscriptionId, groups, details.Values, notices);
+        return Project(subscriptions, groups, details.Values, assignments, roleNames, notices);
+    }
+
+    private static string In(SubscriptionInfo subscription, bool multiple) => multiple ? $" in {subscription.Name}" : "";
+
+    private SubscriptionInfo[] SelectSubscriptions(JsonElement accounts)
+    {
+        var available = accounts.ValueKind != JsonValueKind.Array ? [] : accounts.EnumerateArray()
+            .Where(account => Guid.TryParse(GetString(account, "id"), out _))
+            .Select(account => (Info: new SubscriptionInfo(GetString(account, "id"),
+                    GetString(account, "name") is { Length: > 0 } name ? name : GetString(account, "id"),
+                    GetString(account, "tenantId") is { Length: > 0 } tenant ? tenant : null),
+                Default: Value(account, "isDefault").ValueKind == JsonValueKind.True))
+            .ToArray();
+
+        if (settings.Subscriptions.Count == 0)
+        {
+            return available.Where(account => account.Default).Select(account => account.Info).Take(1).ToArray() is [var selected]
+                ? [selected]
+                : throw new InvalidOperationException("Azure CLI did not report a default subscription ID.");
+        }
+
+        return settings.Subscriptions.Select(value => value.Trim()).Where(value => value.Length > 0).Select(requested =>
+                available.Where(account => account.Info.Id.Equals(requested, StringComparison.OrdinalIgnoreCase) ||
+                        account.Info.Name.Equals(requested, StringComparison.OrdinalIgnoreCase))
+                    .Select(account => account.Info).FirstOrDefault()
+                ?? throw new InvalidOperationException($"Subscription '{requested}' is not available to Azure CLI."))
+            .DistinctBy(subscription => subscription.Id, Ids).ToArray() is { Length: > 0 } chosen
+            ? chosen
+            : throw new InvalidOperationException("No subscription was selected.");
+    }
+
+    // One paged Resource Graph query replaces a CLI process per resource. If Resource Graph cannot be read,
+    // the ARM inventory is listed per subscription and each resource is read individually.
+    private async Task<List<JsonElement>> ReadInventoryAsync(SubscriptionInfo[] subscriptions, ConcurrentBag<string> notices,
+        CancellationToken cancellationToken)
+    {
+        try
+        {
+            return await ReadResourceGraphAsync(subscriptions, cancellationToken);
+        }
+        catch (Exception error) when (error is InvalidOperationException or JsonException)
+        {
+            notices.Add("Azure Resource Graph unavailable. Resource details were read individually.");
+            var lists = await Task.WhenAll(subscriptions.Select(subscription =>
+                read(cancellationToken, "resource", "list", "--subscription", subscription.Id)));
+            return lists.SelectMany(list => list.EnumerateArray()).ToList();
+        }
+    }
+
+    private async Task<List<JsonElement>> ReadResourceGraphAsync(SubscriptionInfo[] subscriptions, CancellationToken cancellationToken)
+    {
+        var rows = new List<JsonElement>();
+        var tokens = new HashSet<string>(StringComparer.Ordinal);
+        string? skipToken = null;
+        do
+        {
+            var requestOptions = new Dictionary<string, object> { ["resultFormat"] = "objectArray", ["$top"] = 1000 };
+            if (skipToken is not null)
+                requestOptions["$skipToken"] = skipToken;
+            var body = JsonSerializer.Serialize(new
+            {
+                subscriptions = subscriptions.Select(subscription => subscription.Id),
+                query = ResourceGraphQuery,
+                options = requestOptions
+            });
+            var page = await read(cancellationToken, "rest", "--method", "post", "--url", ResourceGraphPath, "--body", body,
+                "--subscription", subscriptions[0].Id);
+            if (Value(page, "data") is not { ValueKind: JsonValueKind.Array } data)
+                throw new InvalidOperationException("Unexpected Azure Resource Graph response.");
+            rows.AddRange(data.EnumerateArray());
+
+            skipToken = GetString(page, "$skipToken") is { Length: > 0 } next ? next : null;
+            if (skipToken is not null && !tokens.Add(skipToken))
+                throw new InvalidOperationException("Repeated Azure Resource Graph continuation token.");
+        } while (skipToken is not null);
+        return rows;
     }
 
     private async Task<Dictionary<string, string>> ReadProviderVersionsAsync(
@@ -178,11 +297,11 @@ internal sealed class AzureCollector(ReadAzureCli read, int parallelism)
     }
 
     private async Task ReadChildrenAsync(TopologyResource parent, string collection, string version,
-        string subscription, ConcurrentDictionary<string, JsonElement> details, CancellationToken cancellationToken)
+        ConcurrentDictionary<string, JsonElement> details, CancellationToken cancellationToken)
     {
-        await foreach (var child in ReadCollectionAsync(parent.Id + "/" + collection, version, subscription, cancellationToken))
+        await foreach (var child in ReadCollectionAsync(parent.Id + "/" + collection, version, parent.SubscriptionId, cancellationToken))
         {
-            if (TryResource(child, out var resource) && resource.Id.StartsWith(parent.Id + "/", StringComparison.OrdinalIgnoreCase))
+            if (TryResource(child, TagFilter.None, out var resource) && resource.Id.StartsWith(parent.Id + "/", StringComparison.OrdinalIgnoreCase))
                 details.TryAdd(resource.Id, child);
         }
     }
@@ -238,24 +357,24 @@ internal sealed class AzureCollector(ReadAzureCli read, int parallelism)
         }
     }
 
-    private static AzureSnapshot Project(string subscription, string subscriptionId, ResourceGroup[] groups,
-        IEnumerable<JsonElement> details, IEnumerable<string> notices)
+    private AzureSnapshot Project(SubscriptionInfo[] subscriptions, ResourceGroup[] groups, IEnumerable<JsonElement> details,
+        IEnumerable<JsonElement> assignments, IReadOnlyDictionary<string, string> roleNames, IEnumerable<string> notices)
     {
         var resources = new Dictionary<string, TopologyResource>(Ids);
         var connections = new List<Connection>();
-        var inventory = details.Select(item => (Item: item, Resource: TryResource(item, out var r) ? r : null))
-            .Where(entry => entry.Resource is not null).ToArray();
+        var inventory = details.Select(item => (Item: item, Resource: TryResource(item, settings.Tags, out var r) ? r : null))
+            .Where(entry => entry.Resource is not null).Select(entry => (entry.Item, Resource: entry.Resource!)).ToArray();
 
         foreach (var (_, resource) in inventory)
-            resources[resource!.Id] = resource;
+            resources[resource.Id] = resource;
 
         foreach (var (item, resource) in inventory)
         {
-            var owner = resource!;
-            Walk(Value(item, "properties"), owner, "properties", resources, connections);
-            Walk(Value(item, "managedBy"), owner, "managedBy", resources, connections);
-            Walk(Value(item, "identity"), owner, "identity", resources, connections);
+            Walk(Value(item, "properties"), resource, "properties", resources, connections);
+            Walk(Value(item, "managedBy"), resource, "managedBy", resources, connections);
+            Walk(Value(item, "identity"), resource, "identity", resources, connections);
         }
+        AddAccess(inventory, assignments, roleNames, connections);
 
         foreach (var id in connections.SelectMany(connection => new[] { connection.To, connection.From }).Distinct(Ids))
         {
@@ -267,9 +386,37 @@ internal sealed class AzureCollector(ReadAzureCli read, int parallelism)
             .GroupBy(c => (From: c.From.ToUpperInvariant(), To: c.To.ToUpperInvariant(), c.Kind, c.Channel, c.Evidence))
             .Select(group => group.First()).OrderBy(c => c.From, Ids).ThenBy(c => c.To, Ids)
             .ThenBy(c => c.Evidence, StringComparer.Ordinal).ToArray();
-        return new AzureSnapshot(AzureSnapshot.CurrentVersion, DateTimeOffset.UtcNow, subscription, subscriptionId, groups,
+        return new AzureSnapshot(AzureSnapshot.CurrentVersion, DateTimeOffset.UtcNow, subscriptions, groups,
             resources.Values.OrderBy(r => r.Id, Ids).ToArray(), projected,
             notices.Distinct().Order(StringComparer.Ordinal).ToArray());
+    }
+
+    // A role assignment to a managed identity becomes a link from the resource holding that identity to the
+    // resource it can access. Assignments at resource group or subscription scope have no single target and are skipped.
+    private static void AddAccess((JsonElement Item, TopologyResource Resource)[] inventory, IEnumerable<JsonElement> assignments,
+        IReadOnlyDictionary<string, string> roleNames, List<Connection> connections)
+    {
+        var principals = new Dictionary<string, string>(Ids);
+        foreach (var (item, resource) in inventory)
+        {
+            if (GetString(Value(item, "identity"), "principalId") is { Length: > 0 } systemAssigned)
+                principals.TryAdd(systemAssigned, resource.Id);
+            if (Ids.Equals(resource.Type, "Microsoft.ManagedIdentity/userAssignedIdentities") &&
+                GetString(Value(item, "properties"), "principalId") is { Length: > 0 } userAssigned)
+                principals[userAssigned] = resource.Id;
+        }
+
+        foreach (var assignment in assignments)
+        {
+            var properties = Value(assignment, "properties");
+            if (!principals.TryGetValue(GetString(properties, "principalId"), out var holder) ||
+                !ArmId.TryParse(GetString(properties, "scope"), out var target) || Ids.Equals(holder, target.Id))
+                continue;
+            var role = roleNames.GetValueOrDefault(GetString(properties, "roleDefinitionId").Split('/')[^1]);
+            connections.Add(new Connection(holder, target.Id, ConnectionKind.Access,
+                string.IsNullOrWhiteSpace(role) ? "Role assignment" : role, EvidenceSource.Azure,
+                "Microsoft.Authorization/roleAssignments/" + GetString(assignment, "name")));
+        }
     }
 
     private static void Walk(JsonElement value, TopologyResource owner, string path,
@@ -278,7 +425,7 @@ internal sealed class AzureCollector(ReadAzureCli read, int parallelism)
         switch (value.ValueKind)
         {
             case JsonValueKind.Object:
-                if (TryResource(value, out var child) && Value(value, "name").ValueKind == JsonValueKind.String &&
+                if (TryResource(value, TagFilter.None, out var child) && Value(value, "name").ValueKind == JsonValueKind.String &&
                     child.Id.StartsWith(owner.Id + "/", StringComparison.OrdinalIgnoreCase))
                 {
                     if (!resources.TryGetValue(child.Id, out var existing))
@@ -333,7 +480,7 @@ internal sealed class AzureCollector(ReadAzureCli read, int parallelism)
             "properties.servicebusruleid" when diagnostics
                 => (ConnectionKind.Dependency, "Diagnostic messaging authorization rule"),
             "properties.marketplacepartnerid" when diagnostics => (ConnectionKind.DataFlow, "Diagnostic logs → Marketplace partner"),
-            "properties.roledefinitionid" when Ids.Equals(from.Type, "Microsoft.Authorization/roleAssignments")
+            "properties.roledefinitionid" when Ids.Equals(from.Type, RoleAssignments)
                 => (ConnectionKind.Dependency, "Assigned role definition"),
             "properties.policydefinitionid" when Ids.Equals(from.Type, "Microsoft.Authorization/policyAssignments")
                 => (ConnectionKind.Dependency, "Assigned policy definition"),
@@ -358,16 +505,17 @@ internal sealed class AzureCollector(ReadAzureCli read, int parallelism)
         connections.Add(new Connection(from.Id, to.Id, kind, channel, EvidenceSource.Azure, path));
     }
 
-    private static bool TryResource(JsonElement item, out TopologyResource resource)
+    private static bool TryResource(JsonElement item, TagFilter tags, out TopologyResource resource)
     {
         if (!ArmId.TryParse(GetString(item, "id"), out resource))
             return false;
         resource = resource with
         {
             Location = GetString(item, "location"),
-            Kind = Value(item, "kind").ValueKind == JsonValueKind.String ? GetString(item, "kind") : null,
-            Sku = Value(Value(item, "sku"), "name").ValueKind == JsonValueKind.String
-                ? GetString(Value(item, "sku"), "name") : null
+            // Resource Graph reports an absent kind or SKU as an empty string.
+            Kind = GetString(item, "kind") is { Length: > 0 } kind ? kind : null,
+            Sku = GetString(Value(item, "sku"), "name") is { Length: > 0 } sku ? sku : null,
+            Tags = TagSet.From(Value(item, "tags"), tags)
         };
         return true;
     }

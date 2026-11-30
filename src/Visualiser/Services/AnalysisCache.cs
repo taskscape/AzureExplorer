@@ -2,13 +2,15 @@ using System.Security.Cryptography;
 
 namespace AzureArchitecture.Visualiser.Services;
 
-// Saves structured model output under a hash of the exact request body. A change to the model, prompt, schema,
-// inventory shortlist or excerpt produces a different key, so only unchanged requests are answered from disk.
+// Saves structured model output under a hash of the endpoint and the exact request body. A change to the
+// endpoint, model, prompt, schema, inventory shortlist or excerpt produces a different key, so only unchanged
+// requests are answered from disk. A result from one provider or resource is never reused for another.
 internal sealed class AnalysisCache(string folder)
 {
     private const int Capacity = 1024;
 
-    public static string Key(byte[] request) => Convert.ToHexString(SHA256.HashData(request));
+    public static string Key(string endpoint, byte[] request) =>
+        Convert.ToHexString(SHA256.HashData([.. System.Text.Encoding.UTF8.GetBytes(endpoint + "\n"), .. request]));
 
     public async Task<string?> ReadAsync(string key, CancellationToken cancellationToken)
     {

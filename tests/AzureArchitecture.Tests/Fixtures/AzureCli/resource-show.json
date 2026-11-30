@@ -159,7 +159,7 @@
     "type": "Microsoft.ManagedIdentity/userAssignedIdentities",
     "location": "westeurope",
     "properties": {
-      "principalId": "44444444-4444-4444-8444-444444444444"
+      "principalId": "aaaaaaaa-0000-4000-8000-000000000001"
     }
   },
   {
@@ -218,6 +218,11 @@
       "userAssignedIdentities": {
         "/subscriptions/11111111-1111-4111-8111-111111111111/resourceGroups/rg-northstar-identity/providers/Microsoft.ManagedIdentity/userAssignedIdentities/id-northstar-commerce": {}
       }
+    },
+    "tags": {
+      "environment": "production",
+      "application": "orders",
+      "owner": "orders-team@example.test"
     }
   },
   {
@@ -241,6 +246,15 @@
       "configuration": {
         "activeRevisionsMode": "Single"
       }
+    },
+    "identity": {
+      "type": "SystemAssigned",
+      "principalId": "aaaaaaaa-0000-4000-8000-000000000002",
+      "tenantId": "77777777-7777-4777-8777-777777777777"
+    },
+    "tags": {
+      "environment": "production",
+      "application": "fulfillment"
     }
   },
   {
@@ -251,6 +265,10 @@
     "properties": {
       "publicNetworkAccess": "Disabled",
       "version": "12.0"
+    },
+    "tags": {
+      "environment": "production",
+      "application": "fulfillment"
     }
   },
   {
@@ -313,5 +331,22 @@
   {
     "id": "/subscriptions/11111111-1111-4111-8111-111111111111/resourceGroups/rg-northstar-monitoring/providers/Microsoft.Insights/activityLogAlerts/alert-connectivity-change",
     "error": "ResourceNotFound"
+  },
+  {
+    "id": "/subscriptions/22222222-2222-4222-8222-222222222222/resourceGroups/rg-northstar-shared-connectivity/providers/Microsoft.Network/virtualNetworks/shared-transit-vnet",
+    "name": "shared-transit-vnet",
+    "type": "Microsoft.Network/virtualNetworks",
+    "location": "westeurope",
+    "tags": {
+      "environment": "shared"
+    },
+    "properties": {
+      "addressSpace": {
+        "addressPrefixes": [
+          "10.40.0.0/16"
+        ]
+      },
+      "provisioningState": "Succeeded"
+    }
   }
 ]

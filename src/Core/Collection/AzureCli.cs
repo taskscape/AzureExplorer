@@ -5,7 +5,7 @@ using System.Text.Json;
 
 namespace AzureArchitecture.Collector;
 
-internal sealed class AzureCli
+public sealed class AzureCli
 {
     private readonly string executable = FindExecutable();
 

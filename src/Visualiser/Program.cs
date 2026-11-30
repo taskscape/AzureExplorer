@@ -1,4 +1,5 @@
 using AzureArchitecture.Collector;
+using AzureArchitecture.Topology;
 using AzureArchitecture.Visualiser.Components;
 using AzureArchitecture.Visualiser.Services;
 
@@ -20,7 +21,16 @@ internal static class VisualiserApplication
         builder.Services.AddRazorComponents().AddInteractiveServerComponents();
         builder.Services.AddHttpClient<OpenAiTopologyExtractor>(client => client.Timeout = TimeSpan.FromSeconds(80))
             .ConfigurePrimaryHttpMessageHandler(() => new HttpClientHandler { AllowAutoRedirect = false });
-        builder.Services.AddSingleton<CaptureAzureSnapshot>(token => new AzureCollector(new AzureCli(), 6).CollectAsync(token));
+        builder.Services.AddSingleton<CaptureAzureSnapshot>(_ =>
+        {
+            var options = new CollectorOptions
+            {
+                Subscriptions = (builder.Configuration["Architecture:Subscriptions"] ?? "")
+                    .Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries),
+                Tags = TagFilter.Parse(builder.Configuration["Architecture:TagKeys"])
+            };
+            return token => new AzureCollector(new AzureCli(), 6, options).CollectAsync(token);
+        });
         builder.Services.AddSingleton<TopologyRefreshService>();
         builder.Services.AddHostedService(services => services.GetRequiredService<TopologyRefreshService>());
         configure?.Invoke(builder);

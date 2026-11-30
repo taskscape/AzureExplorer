@@ -1,4 +1,4 @@
-﻿<Project Sdk="Microsoft.NET.Sdk">
+<Project Sdk="Microsoft.NET.Sdk">
 
   <PropertyGroup>
     <OutputType>Exe</OutputType>
@@ -8,6 +8,6 @@
   </PropertyGroup>
 
   <ItemGroup>
-    <Compile Include="../Topology/*.cs" Link="Topology/%(Filename)%(Extension)" />
+    <ProjectReference Include="../Core/AzureArchitecture.Core.csproj" />
   </ItemGroup>
 </Project>

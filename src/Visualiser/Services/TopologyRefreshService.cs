@@ -11,6 +11,7 @@ internal sealed record MapState(
     public static MapState Empty { get; } = new(null, DocumentTopology.Empty, [], null, null, null, false, false);
     public bool Capturing { get; init; }
     public string? CaptureNotice { get; init; }
+    public SnapshotHistoryEntry[] History { get; init; } = [];
 }
 
 internal delegate Task<AzureSnapshot> CaptureAzureSnapshot(CancellationToken cancellationToken);
@@ -20,10 +21,12 @@ internal sealed class TopologyRefreshService : BackgroundService
     private readonly OpenAiTopologyExtractor analyser;
     private readonly CaptureAzureSnapshot capture;
     private readonly bool autoAnalyse;
+    private readonly int historyLimit;
     private readonly TimeSpan interval;
     private readonly object sync = new();
     private readonly SemaphoreSlim readGate = new(1);
     private readonly AnalysisCache cache;
+    private readonly Dictionary<string, AzureSnapshot> baselines = new(StringComparer.Ordinal);
     private (DateTime Timestamp, long Size)? snapshotStamp;
     private SourceData? input;
     private string? attempted;
@@ -47,12 +50,14 @@ internal sealed class TopologyRefreshService : BackgroundService
             ? Path.Combine(Path.GetDirectoryName(SnapshotPath)!, "analysis-cache")
             : Path.GetFullPath(cachePath, basePath));
         autoAnalyse = configuration.GetValue("Architecture:AutoAnalyse", false);
+        historyLimit = Math.Clamp(configuration.GetValue("Architecture:HistoryLimit", 100), 0, 10_000);
         interval = TimeSpan.FromSeconds(Math.Clamp(configuration.GetValue("Architecture:RefreshSeconds", 3), 1, 300));
     }
 
     public string SnapshotPath { get; }
     public string DocumentationPath { get; }
     public bool ApiConfigured => analyser.Configured;
+    public string AnalysisHint => analyser.ConfigurationHint;
     public MapState Current => Volatile.Read(ref current);
 
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
@@ -65,6 +70,31 @@ internal sealed class TopologyRefreshService : BackgroundService
             if (autoAnalyse && analysis.IsCompleted)
                 analysis = AnalyseAsync(automatic: true, stoppingToken);
         } while (await timer.WaitForNextTickAsync(stoppingToken));
+    }
+
+    // Loads an archived capture for comparison. Archived files never change, so each is read once.
+    public async Task<AzureSnapshot?> LoadHistoryAsync(string name, CancellationToken cancellationToken)
+    {
+        lock (baselines)
+        {
+            if (baselines.TryGetValue(name, out var cached))
+                return cached;
+        }
+        try
+        {
+            var snapshot = await SnapshotHistory.ReadAsync(SnapshotPath, name, cancellationToken);
+            lock (baselines)
+            {
+                if (baselines.Count >= 16)
+                    baselines.Clear();
+                baselines[name] = snapshot;
+            }
+            return snapshot;
+        }
+        catch (Exception error) when (error is IOException or JsonException or InvalidDataException or UnauthorizedAccessException)
+        {
+            return null;
+        }
     }
 
     private async Task RefreshAsync(CancellationToken cancellationToken)
@@ -83,6 +113,7 @@ internal sealed class TopologyRefreshService : BackgroundService
     private async Task ReadSourcesAsync(CancellationToken cancellationToken)
     {
         var snapshot = Current.Snapshot;
+        var history = Current.History;
         string? snapshotNotice = null;
         string? documentNotice = null;
         ArchitectureDocument[] documents = [];
@@ -96,13 +127,11 @@ internal sealed class TopologyRefreshService : BackgroundService
             }
             else if (snapshotStamp != (file.LastWriteTimeUtc, file.Length))
             {
-                await using var stream = new FileStream(SnapshotPath, FileMode.Open, FileAccess.Read,
-                    FileShare.ReadWrite | FileShare.Delete, 4096, useAsync: true);
-                var candidate = await JsonSerializer.DeserializeAsync<AzureSnapshot>(stream, AzureSnapshot.Json, cancellationToken);
-                if (!Valid(candidate))
-                    throw new InvalidDataException("Unsupported snapshot.");
-                snapshot = candidate;
+                snapshot = await SnapshotFile.ReadAsync(SnapshotPath, cancellationToken);
                 snapshotStamp = (file.LastWriteTimeUtc, file.Length);
+                // Archive here as well as in the collector, so any publisher's captures are kept for comparison.
+                await SnapshotHistory.ArchiveAsync(SnapshotPath, snapshot, historyLimit, cancellationToken);
+                history = SnapshotHistory.List(SnapshotPath);
             }
         }
         catch (Exception error) when (error is IOException or JsonException or InvalidDataException or UnauthorizedAccessException)
@@ -120,9 +149,9 @@ internal sealed class TopologyRefreshService : BackgroundService
         }
 
         var resources = snapshot?.Resources ?? [];
-        var subscriptionId = snapshot?.SubscriptionId;
-        var catalogHash = Hash(new { analyser.Model, subscriptionId, resources });
-        var next = new SourceData(Hash(new { catalogHash, documents }), resources, subscriptionId, documents);
+        string[] subscriptionIds = snapshot?.SubscriptionIds ?? [];
+        var catalogHash = Hash(new { analyser.Model, analyser.Endpoint, subscriptionIds, resources });
+        var next = new SourceData(Hash(new { catalogHash, documents }), resources, subscriptionIds, documents);
         lock (sync)
         {
             var previous = input;
@@ -133,6 +162,7 @@ internal sealed class TopologyRefreshService : BackgroundService
             current = current with
             {
                 Snapshot = snapshot,
+                History = history,
                 CaptureNotice = ReferenceEquals(snapshot, current.Snapshot) ? current.CaptureNotice : null,
                 SnapshotNotice = snapshotNotice,
                 DocumentationNotice = documentNotice,
@@ -199,7 +229,7 @@ internal sealed class TopologyRefreshService : BackgroundService
         {
             // Unchanged documents are answered from the saved cache, including after a restart.
             foreach (var document in data.Documents)
-                results.Add(await analyser.AnalyseAsync(document, data.Resources, data.SubscriptionId, cache, cancellationToken));
+                results.Add(await analyser.AnalyseAsync(document, data.Resources, data.SubscriptionIds, cache, cancellationToken));
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
@@ -225,23 +255,8 @@ internal sealed class TopologyRefreshService : BackgroundService
         }
     }
 
-    private static bool Valid(AzureSnapshot? value)
-    {
-        if (value is not { Version: AzureSnapshot.CurrentVersion, Resources: not null, Groups: not null, Connections: not null, Notices: not null } ||
-            value.CapturedAt == default || string.IsNullOrWhiteSpace(value.Subscription))
-            return false;
-
-        var ids = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-        return value.Resources.All(r => r is not null && !string.IsNullOrEmpty(r.Name) && !string.IsNullOrEmpty(r.Type) &&
-                r.Group is not null && r.Location is not null && !string.IsNullOrWhiteSpace(r.Id) && ids.Add(r.Id) &&
-                (r.ParentId is null || r.Id.StartsWith(r.ParentId + "/", StringComparison.OrdinalIgnoreCase))) &&
-            value.Groups.All(group => group is not null && !string.IsNullOrWhiteSpace(group.Name) && group.Location is not null) &&
-            value.Connections.All(link => link is not null && link.From is not null && link.To is not null &&
-                ids.Contains(link.From) && ids.Contains(link.To) && link.Channel is not null && link.Evidence is not null);
-    }
-
     private static string Hash<T>(T input) => Convert.ToHexString(SHA256.HashData(JsonSerializer.SerializeToUtf8Bytes(input)));
 
-    private sealed record SourceData(string Fingerprint, TopologyResource[] Resources, string? SubscriptionId,
+    private sealed record SourceData(string Fingerprint, TopologyResource[] Resources, string[] SubscriptionIds,
         ArchitectureDocument[] Documents);
 }

@@ -1,13 +1,20 @@
 # Azure Topology
 
-Azure Topology is a local .NET 10 solution with a C# collector and a Blazor Server visualiser. The collector uses the Azure CLI's current default subscription. The visualiser reads the collector's file and optional architecture documentation.
+Azure Topology is a local .NET 10 solution with a C# collector and a Blazor Server visualiser. The collector reads one or more Azure subscriptions through Azure CLI, using the CLI's default subscription unless you name others. The visualiser reads the collector's file, keeps a history of earlier captures and adds optional architecture documentation.
+
+The solution has four projects:
+
+- `src/Core` holds the snapshot model, file handling, capture history and comparison, and the Azure collector. The other projects reference it.
+- `src/Collector` is the command-line collector.
+- `src/Visualiser` is the Blazor Server application.
+- `tests/AzureArchitecture.Tests` is the xUnit and Playwright suite.
 
 ## Run locally
 
-Install the .NET 10 SDK and Azure CLI. Sign in with an identity that can read the subscription. Check the target before collecting.
+Install the .NET 10 SDK and Azure CLI. Sign in with an identity that can read the subscriptions. Check the target before collecting.
 
 ~~~powershell
-az account show --query "{subscription:name, default:isDefault}" --output table
+az account list --query "[].{subscription:name, default:isDefault}" --output table
 dotnet build AzureArchitecture.sln
 ~~~
 
@@ -17,15 +24,37 @@ From the repository root, run the collector in one terminal. Omit `--watch 60` f
 dotnet run --project src/Collector -- --output data/snapshot.json --watch 60
 ~~~
 
+| Collector option | Default | Purpose |
+| --- | --- | --- |
+| `--subscription <id or name>` | CLI default | Subscription to capture. Repeat the option to capture several into one snapshot. |
+| `--tag-keys <keys>` | See below | Comma-separated tag keys to capture, `*` for every tag, or `none` |
+| `--history <count>` | `100` | Earlier captures to keep for comparison. `0` disables the history. |
+| `--parallelism <1–16>` | `6` | Concurrent Azure CLI requests |
+| `--watch <seconds>` | single capture | Repeat the capture after this pause, at least 15 seconds |
+
 Run the visualiser in another terminal. Open [Azure Topology](http://localhost:5164/).
 
 ~~~powershell
 dotnet run --project src/Visualiser --no-launch-profile
 ~~~
 
-The browser refreshes when the snapshot changes. The capture time is shown in the sidebar. If a later capture is unavailable or invalid, the visualiser keeps the last usable capture in memory and shows its status. The collector writes successful captures atomically and pins each collection pass to the subscription it resolved at the start.
+The browser refreshes when the snapshot changes. The capture time is shown in the sidebar. If a later capture is unavailable or invalid, the visualiser keeps the last usable capture in memory and shows its status. The collector writes successful captures atomically and pins each collection pass to the subscriptions it resolved at the start. Snapshots written by earlier versions of the collector are upgraded when read.
 
 You can also capture from the browser. **Refresh Azure** runs the same collection with Azure CLI under the visualiser's own process account and publishes the result to the configured snapshot path. It does not send anything to OpenAI.
+
+## How the collector reads Azure
+
+The collector reads each subscription's inventory with paged [Azure Resource Graph](https://learn.microsoft.com/en-us/azure/governance/resource-graph/overview) queries through `az rest`. A large inventory takes a few requests instead of one Azure CLI process per resource. Resources returned without provider properties are read individually. If Resource Graph cannot be read, the collector lists and reads every resource, and adds a capture notice. Resource Graph can lag a few minutes behind recent changes.
+
+It then reads subscription-scope role assignments, policy assignments, budgets and diagnostic settings, and selected child collections for Azure Web, SQL, Storage, Service Bus, Event Hubs, Cosmos DB, Azure AI Services, Communication Services, Virtual Network, Front Door and Container Apps resources. Child coverage depends on the resource provider. Capture notices identify any collections that could not be read completely.
+
+Relationships come from explicit ARM IDs in resource properties, known configurations such as Application Insights to Log Analytics, and role assignments:
+
+- **Managed identity access.** When a role assignment grants a managed identity a role on a resource, the map links the resource holding that identity to the resource it can access, labelled with the role name. User-assigned identities link through the identity resource. Assignments at a resource group or subscription scope have no single target and don't produce a link.
+- **Tags.** Only these tag keys are captured by default: `environment`, `env`, `application`, `app`, `workload`, `project`, `service`, `component`, `tier`, `team`, `costcenter` and `cost-center`. Tags can contain personal or commercial details, so widen the list deliberately with `--tag-keys` or `Architecture__TagKeys`.
+- **Several subscriptions.** Resource groups are kept apart by subscription, so equally named groups in different subscriptions don't merge. References into subscriptions that weren't captured appear under **External subscription**.
+
+The map reflects configuration and documentation. Request traces, traffic volume, data-plane objects and application-level calls without supporting evidence require additional data sources.
 
 ## Run the tests and open the simulated topology
 
@@ -34,13 +63,13 @@ You can also capture from the browser. **Refresh Azure** runs the same collectio
 ./scripts/showtests.ps1 -OpenBrowser
 ```
 
-The test script builds the xUnit project, installs Playwright's headless Chromium when needed, and runs the collector, document analysis, snapshot and browser tests. Use `-SkipBrowserInstall` with an existing Playwright Chromium installation, or `-Filter 'FullyQualifiedName~CollectorTests'` to run one test class. The first restore or browser installation can require internet access.
+The test script builds the xUnit project, installs Playwright's headless Chromium when needed, and runs the collector, document analysis, snapshot, layout, export and browser tests. Use `-SkipBrowserInstall` with an existing Playwright Chromium installation, or `-Filter 'FullyQualifiedName~CollectorTests'` to run one test class. The first restore or browser installation can require internet access.
 
-The visualiser script runs the Northstar Distribution example at [http://127.0.0.1:5165](http://127.0.0.1:5165). Use `-Port` to choose another local port or press Ctrl+C to stop the server. The example uses an isolated temporary snapshot, documentation folder and analysis cache. Both scripts replay synthetic Azure CLI and model responses. Azure sign-in and an OpenAI key are unnecessary.
+The visualiser script runs the Northstar Distribution example at [http://127.0.0.1:5165](http://127.0.0.1:5165). Use `-Port` to choose another local port or press Ctrl+C to stop the server. The example uses an isolated temporary snapshot, documentation folder, history and analysis cache. Both scripts replay synthetic Azure CLI and model responses. Azure sign-in and an OpenAI key are unnecessary.
 
-Start with **Overview** to see the Azure groups and on-premises sites. Open **Warsaw Fulfillment Systems** to trace Service Bus deliveries and inventory deltas in opposite directions. **Resource map** shows the documented order flow between App Service, Service Bus, Container Apps and SQL. Switch to **Azure only** to compare it with the ARM inventory, then restore **Azure + documentation** and select a node to inspect the quoted evidence. The example includes a simulated SQL elastic pool collection failure so the partial capture notice can be inspected.
+Start with **Overview** to see the Azure groups and on-premises sites. Open **Warsaw Fulfillment Systems** to trace Service Bus deliveries and inventory deltas in opposite directions. **Resource map** shows the documented order flow between App Service, Service Bus, Container Apps and SQL, and the managed identity access of the commerce identity and the fulfillment worker. Switch to **Azure only** to compare it with the ARM inventory, then restore **Azure + documentation** and select a node to inspect the quoted evidence. Choose **Group by → Tag: application** to see the order and fulfillment workloads. The example includes a simulated SQL elastic pool collection failure so the partial capture notice can be inspected.
 
-The [Azure CLI fixtures](tests/AzureArchitecture.Tests/Fixtures/AzureCli) contain the account, group, inventory, resource detail, provider metadata and ARM collection responses. The [source documents](tests/AzureArchitecture.Tests/Fixtures/Documentation) cover on-premises integration, the order pipeline and recovery procedures. [Simulated analysis responses](tests/AzureArchitecture.Tests/Fixtures/document-analysis.json) supply document quotes and endpoints to the application's evidence validator.
+The [Azure CLI fixtures](tests/AzureArchitecture.Tests/Fixtures/AzureCli) contain the accounts, groups, inventory, resource details, provider metadata, role assignments and definitions, and ARM collection responses for two subscriptions. The test replay serves the inventory as paged Resource Graph results. The [source documents](tests/AzureArchitecture.Tests/Fixtures/Documentation) cover on-premises integration, the order pipeline and recovery procedures. [Simulated analysis responses](tests/AzureArchitecture.Tests/Fixtures/document-analysis.json) supply document quotes and endpoints to the application's evidence validator.
 
 ## Explore the map
 
@@ -48,24 +77,45 @@ The [Azure CLI fixtures](tests/AzureArchitecture.Tests/Fixtures/AzureCli) contai
 - Select a resource group to inspect its connections. Use its open button or the sidebar to see individual resources and cross-group peers.
 - Open a resource to see its child resources and the links into and out of that composition. Open a child or an endpoint to continue exploring.
 - Use **Resource map** to show every identified resource and its directed relationships on one chart.
-- The overview shows populated Azure resource groups and groups identified in documentation. Names wrap in chart cards, and each arrow has a relationship label.
-- **Subscription scope** shows resources owned directly by the subscription. The collector lists role assignments, policy assignments, budgets and diagnostic settings through Azure CLI. Capture notices identify any subscription collections that could not be read completely.
-- Use **All resources** to search the full inventory, including child resources, Azure references and documented external systems.
-- The arrow points from dependent to dependency for a dependency, from sender to receiver for a flow, and from the containing property to its target for a generic reference. The inspector gives the exact Azure property or a cited document excerpt. **Data flow only** filters out dependencies and generic references.
+- The overview shows populated Azure resource groups and groups identified in documentation. With several subscriptions, the sidebar lists the groups under each subscription.
+- **Group by** regroups the overview by a captured tag instead of by resource group. A resource without the tag takes the value of its nearest tagged parent, then of its resource group.
+- **Subscription scope** shows resources owned directly by the subscription.
+- Use **All resources** to search the full inventory, including child resources, Azure references, documented external systems and tag values.
+- **Changes** compares the current capture with an earlier one. See [Compare captures](#compare-captures).
 
-The collector reads the ARM inventory, provider resource details, embedded children and selected child collections. It includes explicit ARM IDs, known configurations such as Application Insights to Log Analytics, and external ARM references. Child coverage depends on the resource provider. The collector lists additional children for supported Azure Web, SQL, Storage, Service Bus, Event Hubs, Cosmos DB, Azure AI Services, Communication Services, Virtual Network, Front Door and Container Apps resource types. The map reflects configuration and documentation. Request traces, traffic volume, data-plane objects and application-level calls without supporting evidence require additional data sources.
+Charts are laid out in layers. Arrows run downwards from a dependent to its dependency where the links allow, and unlinked cards follow in a compact grid. Each arrow has a relationship label. The arrow points from dependent to dependency for a dependency, from sender to receiver for a flow, from the identity holder to the accessed resource for managed identity access, and from the containing property to its target for a generic ARM reference.
+
+**Data flow only** hides everything except data flows. Generic ARM references, such as dashboard tiles and alert scopes, are hidden until you tick **ARM references**. The inspector gives the exact Azure property, the role assignment or a cited document excerpt, the resource's captured tags, and an **Open in Azure portal** link in the directory that owns the subscription.
+
+The address bar records the view, the open group or resource, the selection, the search and the filters. Bookmark or share a link to return to the same view, and use the browser's Back and Forward buttons to retrace your steps.
+
+**Export** downloads the current chart as an SVG image, a Mermaid flowchart or a draw.io diagram, laid out as on screen. In **All resources**, **Export CSV** downloads the filtered inventory. CSV cells that start with a formula character are prefixed with an apostrophe so spreadsheets don't evaluate them.
+
+## Compare captures
+
+The collector and the visualiser keep each capture whose topology differs from the previous one in a `history` folder beside the snapshot. Captures that change only the capture time or notices aren't kept again. The newest 100 are kept by default. Change the limit with the collector's `--history` option and the visualiser's `Architecture__HistoryLimit` setting.
+
+Open **Changes** to compare the current capture with the most recent earlier capture whose topology differs, or choose another capture from **Compare with**. The comparison lists resources added, removed or changed (location, SKU, kind or tags), and Azure relationships added or removed. While a comparison is selected, resources added since that capture are marked **New** on every chart.
 
 ## Analyse documentation
 
 Put documents in `data/documentation` or set a different folder. The reader searches subdirectories and accepts plain text, Markdown, reStructuredText, AsciiDoc, JSON, YAML, XML, CSV, Bicep, Terraform, Mermaid, PlantUML and Word documents. Word extraction uses the text in the main body. Files over 256 KiB and files beyond the first 100 supported readable documents are skipped. Use resource names, ARM IDs or group names in the documentation to help match the right endpoints.
 
-Make `OPENAI_API_KEY` available to the visualiser process through your environment or secret manager, then click **Analyse documents**. Analysis matches documents against the current snapshot, or runs with an empty Azure inventory when no snapshot is available. Analysis sends excerpts, the selected subscription ID and a shortlist of Azure resource details, including ARM IDs, to the OpenAI Responses API. Only place documentation approved for this processing in the configured folder.
+Configure a model endpoint, then click **Analyse documents**. Analysis matches documents against the current snapshot, or runs with an empty Azure inventory when no snapshot is available. Analysis sends excerpts, the captured subscription IDs and a shortlist of Azure resource details, including ARM IDs, to the configured Responses API. Only place documentation approved for this processing in the configured folder.
 
-Documents can identify named groups and systems in other subscriptions, on-premises networks, other clouds and SaaS platforms. Include the system name and its scope or group, and describe what depends on it or which way data moves. For example, “The Azure app `orders-api` sends shipment events to `Dispatch Gateway` in the on-premises `Warehouse Systems` group.” External systems with no stated group appear under **External systems**. A quoted ARM ID lets the visualiser reuse an existing Azure reference and identify its subscription group.
+| Endpoint | Settings | Credentials |
+| --- | --- | --- |
+| OpenAI (default) | none | `OPENAI_API_KEY` |
+| Azure OpenAI or Foundry, with a key | `OpenAI__Endpoint=https://<resource>.openai.azure.com/openai/v1` and `OpenAI__Model=<deployment name>` | `AZURE_OPENAI_API_KEY`, sent in the `api-key` header |
+| Azure OpenAI or Foundry, with Microsoft Entra ID | as above, plus `OpenAI__Authentication=AzureCli` | The visualiser's Azure CLI sign-in. The identity needs the **Cognitive Services OpenAI User** role on the resource. |
+
+With an Azure endpoint, documents stay within your Azure OpenAI resource. Each key is read only for its own provider, so an OpenAI key is never sent to Azure and the reverse. The endpoint must be an `https` address without a query string. With Microsoft Entra ID, the visualiser requests a token through `az account get-access-token` and reuses it until shortly before it expires.
+
+Documents can identify named groups and systems in other subscriptions, on-premises networks, other clouds and SaaS platforms. Include the system name and its scope or group, and describe what depends on it or which way data moves. For example, “The Azure app `orders-api` sends shipment events to `Dispatch Gateway` in the on-premises `Warehouse Systems` group.” External systems with no stated group appear under **External systems**. A quoted ARM ID lets the visualiser reuse an existing Azure reference and identify its subscription group. Documented groups in a captured subscription are treated as part of the Azure inventory.
 
 The inspector shows the source document and a verbatim quote for discovered groups, systems and links. If analysis fails, the Azure map stays usable and the visualiser reports the failure.
 
-The visualiser saves each extraction result in an `analysis-cache` folder beside the snapshot, keyed by a hash of the complete request. Unchanged documents reuse saved results without another API call, including after a restart. A change to a document, the matching Azure inventory, the model or the extraction prompt sends a new request. Delete the folder to force a fresh analysis. The folder holds quotes from your documents, so protect it as you would the documentation.
+The visualiser saves each extraction result in an `analysis-cache` folder beside the snapshot, keyed by a hash of the endpoint and the complete request. Unchanged documents reuse saved results without another API call, including after a restart. A change to a document, the matching Azure inventory, the endpoint, the model or the extraction prompt sends a new request. Delete the folder to force a fresh analysis. The folder holds quotes from your documents, so protect it as you would the documentation.
 
 Switch between **Azure only** and **Azure + documentation** to hide or show the documented groups, resources and links.
 
@@ -80,11 +130,16 @@ Settings can be overridden with environment variables or standard ASP.NET Core c
 | `Architecture__SnapshotPath` | `data/snapshot.json` | Snapshot file watched by the visualiser |
 | `Architecture__DocumentationPath` | `data/documentation` | Documentation folder |
 | `Architecture__AnalysisCachePath` | `analysis-cache` beside the snapshot | Saved document analysis results |
+| `Architecture__HistoryLimit` | `100` | Earlier captures kept in `history` beside the snapshot. `0` disables the history. |
+| `Architecture__Subscriptions` | CLI default | Comma-separated subscription IDs or names for **Refresh Azure** |
+| `Architecture__TagKeys` | See [How the collector reads Azure](#how-the-collector-reads-azure) | Tag keys captured by **Refresh Azure**, `*` or `none` |
 | `Architecture__RefreshSeconds` | `3` | Local file polling interval in seconds |
 | `Architecture__AutoAnalyse` | `false` | Analyse changed input without a button click |
-| `OpenAI__Model` | `gpt-4.1-mini` | Responses API model with Structured Outputs support |
+| `OpenAI__Endpoint` | `https://api.openai.com/v1` | Responses API base address |
+| `OpenAI__Authentication` | `ApiKey` | `AzureCli` to sign in to Azure OpenAI with Microsoft Entra ID |
+| `OpenAI__Model` | `gpt-4.1-mini` | Model, or Azure deployment name, with Structured Outputs support |
 | `ASPNETCORE_URLS` | `http://localhost:5164` | Local visualiser binding |
 
 The app uses local access by default. If you deploy it for other users, put it behind authentication and HTTPS before serving subscription topology.
 
-Azure commands and API references: [Azure resource commands](https://learn.microsoft.com/en-us/cli/azure/resource?view=azure-cli-latest), [Azure AI deployments list](https://learn.microsoft.com/en-us/rest/api/aifoundry/accountmanagement/deployments/list?view=rest-aifoundry-accountmanagement-2025-06-01), [Activity Log alerts list](https://learn.microsoft.com/en-us/rest/api/monitor/activity-log-alerts/list-by-resource-group?view=rest-monitor-2020-10-01), [OpenAI Structured Outputs](https://developers.openai.com/api/docs/guides/structured-outputs).
+Azure commands and API references: [Azure Resource Graph REST API](https://learn.microsoft.com/en-us/rest/api/azureresourcegraph/resourcegraph/resources/resources), [Azure resource commands](https://learn.microsoft.com/en-us/cli/azure/resource?view=azure-cli-latest), [Role assignments list](https://learn.microsoft.com/en-us/rest/api/authorization/role-assignments/list-for-subscription), [Azure AI deployments list](https://learn.microsoft.com/en-us/rest/api/aifoundry/accountmanagement/deployments/list?view=rest-aifoundry-accountmanagement-2025-06-01), [Activity Log alerts list](https://learn.microsoft.com/en-us/rest/api/monitor/activity-log-alerts/list-by-resource-group?view=rest-monitor-2020-10-01), [Azure OpenAI Responses API](https://learn.microsoft.com/en-us/azure/foundry/openai/how-to/responses), [OpenAI Structured Outputs](https://developers.openai.com/api/docs/guides/structured-outputs).

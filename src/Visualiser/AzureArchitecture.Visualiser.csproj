@@ -9,7 +9,6 @@
 
   <ItemGroup>
     <InternalsVisibleTo Include="AzureArchitecture.Tests" />
-    <Compile Include="../Topology/*.cs" Link="Topology/%(Filename)%(Extension)" />
-    <Compile Include="../Collector/AzureCli.cs;../Collector/AzureCollector.cs" Link="Collector/%(Filename)%(Extension)" />
+    <ProjectReference Include="../Core/AzureArchitecture.Core.csproj" />
   </ItemGroup>
 </Project>

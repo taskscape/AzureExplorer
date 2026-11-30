@@ -395,6 +395,40 @@ marker path { stroke: currentColor; fill: none; stroke-width: 1.25; }
 .inventory-table th { color: var(--muted); font-size: 11px; background: var(--table-header); }
 .inventory-table td button { border: 0; padding: 2px 0; background: transparent; color: var(--mint); text-align: left; }
 
+:root { --access: #8db7ff; --added: #63dcb3; --removed: #f39a9a; --changed: #f2c78a; }
+:root[data-theme="light"] { --access: #2f6fbf; --added: #148f6b; --removed: #b8403f; --changed: #9a6512; }
+.access { color: var(--access); }
+.edge.access { stroke-dasharray: 2 3; }
+.legend-line.access { border-top-style: dotted; }
+.legend-new { display: inline-block; width: 12px; height: 12px; border: 2px solid var(--added); border-radius: 3px; }
+.map-node.added .node-select { border-color: var(--added); box-shadow: 0 0 0 2px color-mix(in srgb, var(--added) 25%, transparent), 0 4px 12px var(--node-shadow); }
+.map-node.added .node-foot span:last-child { color: var(--added); font-weight: 700; }
+.sidebar-subheading { margin: 10px 6px 3px; font-size: 10px; font-weight: 700; letter-spacing: .04em; text-transform: uppercase; color: var(--nav-counter); overflow-wrap: anywhere; }
+.select-control { display: flex; align-items: center; gap: 5px; padding: 0 6px; border: 1px solid var(--control-border); border-radius: 6px; background: var(--control-background); color: var(--muted); }
+.select-control select { max-width: 190px; border: 0; background: transparent; color: var(--text); font-size: 11px; padding: 6px 0; }
+.select-control option { background: var(--panel); color: var(--text); }
+.toolbar-button, .export-menu summary { display: flex; align-items: center; gap: 5px; border: 1px solid var(--control-border); border-radius: 6px; background: var(--control-background); color: var(--picker-text); font-size: 11px; padding: 6px 8px; cursor: pointer; }
+.toolbar-button:hover, .export-menu summary:hover { background: var(--picker-hover); }
+.export-menu { position: relative; }
+.export-menu summary { list-style: none; }
+.export-menu summary::-webkit-details-marker { display: none; }
+.export-options { position: absolute; right: 0; top: calc(100% + 4px); z-index: 5; display: grid; min-width: 130px; padding: 4px; border: 1px solid var(--control-border); border-radius: 7px; background: var(--panel); box-shadow: 0 8px 20px var(--node-shadow); }
+.export-options button { border: 0; border-radius: 4px; background: transparent; color: var(--picker-text); font-size: 11px; padding: 6px 8px; text-align: left; }
+.export-options button:hover { background: var(--picker-hover); }
+a.detail-action { text-decoration: none; }
+.changes { padding: 12px 14px 18px; max-height: 70vh; overflow: auto; }
+.change-summary { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin-bottom: 8px; }
+.chip { padding: 3px 8px; border-radius: 10px; border: 1px solid currentColor; font-size: 11px; font-weight: 650; }
+.chip.added { color: var(--added); }
+.chip.removed { color: var(--removed); }
+.chip.changed { color: var(--changed); }
+.change-baseline { margin-left: auto; font-size: 11px; color: var(--muted); }
+.changes-heading { margin: 16px 0 6px; font-size: 13px; }
+.changes-empty { margin-top: 10px; }
+.changes-table { min-width: 0; }
+.tag-name { overflow-wrap: anywhere; }
+.tag-cell { font-size: 11px; color: var(--muted); }
+
 @media (max-width: 1210px) {
     .workspace { grid-template-columns: 176px minmax(0, 1fr) 220px; }
     .metric-icon { width: 28px; height: 28px; }

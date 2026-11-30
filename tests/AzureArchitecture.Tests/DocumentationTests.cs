@@ -66,7 +66,7 @@ public sealed class DocumentationTests
         using var client = new HttpClient(replay, disposeHandler: false);
         var extractor = replay.CreateExtractor(client, new ConfigurationBuilder().Build());
         var results = await Task.WhenAll(docs.Select(document => extractor.AnalyseAsync(document, snapshot.Resources,
-            snapshot.SubscriptionId, CancellationToken.None)));
+            snapshot.SubscriptionIds, CancellationToken.None)));
         var topology = DocumentTopology.Merge(results.Concat(results));
 
         Assert.Equal(3, replay.Requests.Count);
@@ -136,8 +136,103 @@ public sealed class DocumentationTests
         Assert.DoesNotContain(refreshed.Links, link => link.Channel == "Validated orders");
 
         Task<DocumentTopology> AnalyseAsync(ArchitectureDocument source) => replay.CreateExtractor(client, config)
-            .AnalyseAsync(source, snapshot.Resources, snapshot.SubscriptionId, new AnalysisCache(directory.Path), CancellationToken.None);
+            .AnalyseAsync(source, snapshot.Resources, snapshot.SubscriptionIds, new AnalysisCache(directory.Path), CancellationToken.None);
     }
+
+    [Fact]
+    public async Task Sends_azure_openai_requests_with_the_resource_key_or_a_reused_entra_token()
+    {
+        const string endpoint = "https://northstar-ai.openai.azure.com/openai/v1";
+        var snapshot = await new AzureCliReplay().CaptureAsync(CancellationToken.None);
+        var document = await ReadFixtureAsync("order-pipeline.md");
+
+        using var keyed = new DocumentAnalysisReplay
+        {
+            ExpectedUri = endpoint + "/responses",
+            Authorized = request => request.Headers.TryGetValues("api-key", out var values) && values.Single() == "azure-key" &&
+                request.Headers.Authorization is null
+        };
+        using var keyedClient = new HttpClient(keyed, disposeHandler: false);
+        var keyExtractor = new OpenAiTopologyExtractor(keyedClient, Settings(("OpenAI:Endpoint", endpoint + "/"), ("OpenAI:Model", "northstar-extractor")))
+        {
+            ReadApiKey = static () => "azure-key"
+        };
+        Assert.True(keyExtractor.IsAzure);
+        Assert.Equal(6, (await keyExtractor.AnalyseAsync(document, snapshot.Resources, snapshot.SubscriptionIds, CancellationToken.None)).Links.Length);
+        Assert.Equal("Set AZURE_OPENAI_API_KEY on the visualiser process to analyse documents.",
+            new OpenAiTopologyExtractor(keyedClient, Settings(("OpenAI:Endpoint", endpoint))).ConfigurationHint);
+
+        var tokens = 0;
+        using var signedIn = new DocumentAnalysisReplay
+        {
+            ExpectedUri = endpoint + "/responses",
+            Authorized = request => request.Headers.Authorization is { Scheme: "Bearer", Parameter: "entra-token" } && !request.Headers.Contains("api-key")
+        };
+        using var signedInClient = new HttpClient(signedIn, disposeHandler: false);
+        var tokenExtractor = new OpenAiTopologyExtractor(signedInClient, Settings(("OpenAI:Endpoint", endpoint), ("OpenAI:Authentication", "AzureCli")))
+        {
+            ReadApiKey = static () => null,
+            ReadAzureToken = _ =>
+            {
+                tokens++;
+                return Task.FromResult("entra-token");
+            }
+        };
+        Assert.True(tokenExtractor.Configured);
+        await tokenExtractor.AnalyseAsync(document, snapshot.Resources, snapshot.SubscriptionIds, CancellationToken.None);
+        await tokenExtractor.AnalyseAsync(document, snapshot.Resources, snapshot.SubscriptionIds, CancellationToken.None);
+        Assert.Equal(2, signedIn.Requests.Count);
+        Assert.Equal(1, tokens);
+    }
+
+    [Theory]
+    [InlineData("http://northstar-ai.openai.azure.com/openai/v1")]
+    [InlineData("https://northstar-ai.openai.azure.com/openai/v1?api-version=preview")]
+    [InlineData("https://user:secret@northstar-ai.openai.azure.com/openai/v1")]
+    [InlineData("northstar-ai.openai.azure.com")]
+    public void Refuses_endpoints_that_are_not_plain_https_addresses(string endpoint)
+    {
+        using var client = new HttpClient();
+        var extractor = new OpenAiTopologyExtractor(client, Settings(("OpenAI:Endpoint", endpoint))) { ReadApiKey = static () => "key" };
+
+        Assert.False(extractor.Configured);
+        Assert.Equal("Set OpenAI:Endpoint to an https address without a query string.", extractor.ConfigurationHint);
+    }
+
+    [Fact]
+    public async Task Keeps_saved_results_apart_for_different_endpoints()
+    {
+        using var directory = new TemporaryDirectory();
+        var snapshot = await new AzureCliReplay().CaptureAsync(CancellationToken.None);
+        var document = await ReadFixtureAsync("order-pipeline.md");
+        using var openAi = new DocumentAnalysisReplay();
+        using var openAiClient = new HttpClient(openAi, disposeHandler: false);
+        using var azure = new DocumentAnalysisReplay
+        {
+            ExpectedUri = "https://northstar-ai.openai.azure.com/openai/v1/responses",
+            Authorized = static request => request.Headers.Contains("api-key")
+        };
+        using var azureClient = new HttpClient(azure, disposeHandler: false);
+
+        foreach (var (extractor, replay) in new[]
+        {
+            (openAi.CreateExtractor(openAiClient, Settings()), openAi),
+            (new OpenAiTopologyExtractor(azureClient, Settings(("OpenAI:Endpoint", "https://northstar-ai.openai.azure.com/openai/v1")))
+                { ReadApiKey = static () => "azure-key" }, azure)
+        })
+        {
+            await extractor.AnalyseAsync(document, snapshot.Resources, snapshot.SubscriptionIds, new AnalysisCache(directory.Path), CancellationToken.None);
+            await extractor.AnalyseAsync(document, snapshot.Resources, snapshot.SubscriptionIds, new AnalysisCache(directory.Path), CancellationToken.None);
+            Assert.Single(replay.Requests);
+        }
+        Assert.Equal(2, Directory.EnumerateFiles(directory.Path, "*.json").Count());
+    }
+
+    private static IConfiguration Settings(params (string Key, string Value)[] values) => new ConfigurationBuilder()
+        .AddInMemoryCollection(values.Select(value => KeyValuePair.Create(value.Key, (string?)value.Value))).Build();
+
+    private static async Task<ArchitectureDocument> ReadFixtureAsync(string name) =>
+        new(name, await File.ReadAllTextAsync(Path.Combine(FixtureFiles.Root, "Documentation", name)));
 
     [Fact]
     public void Ignores_invented_evidence_unresolved_endpoints_and_self_links()
@@ -167,7 +262,7 @@ public sealed class DocumentationTests
         });
 
         var result = OpenAiTopologyExtractor.ReadTopology(response, "hybrid.md", source,
-            new Dictionary<string, string> { ["r1"] = "orders-api" }, new Dictionary<string, TopologyResource>(), null);
+            new Dictionary<string, string> { ["r1"] = "orders-api" }, new Dictionary<string, TopologyResource>(), []);
 
         Assert.Empty(Assert.Single(result.Groups.Distinct()).Scope);
         var bridge = Assert.Single(result.Resources);

@@ -14,13 +14,18 @@ internal sealed class DocumentAnalysisReplay : HttpMessageHandler
 
     public ConcurrentQueue<string> Requests { get; } = new();
 
+    // The address and credentials every request must carry. The defaults match the OpenAI platform.
+    public string ExpectedUri { get; init; } = "https://api.openai.com/v1/responses";
+    public Func<HttpRequestMessage, bool> Authorized { get; init; } = static request =>
+        request.Headers.Authorization is { Scheme: "Bearer", Parameter: "fixture-only" } && !request.Headers.Contains("api-key");
+
     public OpenAiTopologyExtractor CreateExtractor(HttpClient client, IConfiguration configuration) =>
         new(client, configuration) { ReadApiKey = static () => "fixture-only" };
 
     protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
     {
-        if (request.Method != HttpMethod.Post || request.RequestUri?.AbsoluteUri != "https://api.openai.com/v1/responses" ||
-            request.Headers.Authorization?.Parameter != "fixture-only" || request.Content is null)
+        if (request.Method != HttpMethod.Post || request.RequestUri?.AbsoluteUri != ExpectedUri ||
+            !Authorized(request) || request.Content is null)
             throw new InvalidOperationException("Unexpected document analysis request.");
 
         using var body = await JsonDocument.ParseAsync(await request.Content.ReadAsStreamAsync(cancellationToken),

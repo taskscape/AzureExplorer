@@ -13,12 +13,12 @@ public sealed class CollectorTests
         var replay = new AzureCliReplay();
         var snapshot = await replay.CaptureAsync(CancellationToken.None);
 
-        Assert.Equal("Northstar Distribution | Simulated Azure", snapshot.Subscription);
-        Assert.Equal("11111111-1111-4111-8111-111111111111", snapshot.SubscriptionId);
+        Assert.Equal(new SubscriptionInfo("11111111-1111-4111-8111-111111111111", "Northstar Distribution | Simulated Azure",
+            "77777777-7777-4777-8777-777777777777"), Assert.Single(snapshot.Subscriptions));
         Assert.Equal(7, snapshot.Groups.Length);
         Assert.Contains(snapshot.Groups, group => group.Name == "rg-northstar-future");
         Assert.Equal(58, snapshot.Resources.Length);
-        Assert.Equal(24, snapshot.Connections.Length);
+        Assert.Equal(26, snapshot.Connections.Length);
         Assert.Equal(4, snapshot.Resources.Count(resource => resource.External));
         Assert.Equal(58, snapshot.Resources.Select(resource => resource.Id).Distinct(StringComparer.OrdinalIgnoreCase).Count());
         Assert.DoesNotContain(snapshot.Resources, resource => resource.Name == "ignored-settings-vault" ||
@@ -124,6 +124,94 @@ public sealed class CollectorTests
         Assert.DoesNotContain(snapshot.Resources, resource => resource.Name == "order-returns");
         Assert.Contains("Azure collection topics unavailable for sb-northstar-orders (Microsoft.ServiceBus/namespaces).", snapshot.Notices);
         Assert.Single(replay.Requests, request => request.Contains(topics, StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public async Task Reads_the_inventory_through_paged_resource_graph_queries_and_reads_only_rows_without_properties()
+    {
+        var replay = new AzureCliReplay();
+        var snapshot = await replay.CaptureAsync(CancellationToken.None);
+
+        var queries = replay.Requests.Where(request => request.StartsWith(
+            $"rest --method post --url {AzureCollector.ResourceGraphPath} ", StringComparison.Ordinal)).ToArray();
+        Assert.Equal(3, queries.Length);
+        Assert.Contains(queries, request => request.Contains("\"$skipToken\":\"offset-16\"", StringComparison.Ordinal));
+        Assert.All(queries, request => Assert.Contains("\"subscriptions\":[\"11111111-1111-4111-8111-111111111111\"]", request));
+        Assert.Equal([$"resource show --ids {Find(snapshot, "alert-connectivity-change").Id} --subscription 11111111-1111-4111-8111-111111111111"],
+            replay.Requests.Where(request => request.StartsWith("resource show ", StringComparison.Ordinal)));
+        Assert.DoesNotContain(replay.Requests, request => request.StartsWith("resource list ", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public async Task Falls_back_to_listing_and_reading_each_resource_when_resource_graph_is_unavailable()
+    {
+        var replay = new AzureCliReplay { ResourceGraphAvailable = false };
+        var snapshot = await replay.CaptureAsync(CancellationToken.None);
+        var expected = await new AzureCliReplay().CaptureAsync(CancellationToken.None);
+
+        Assert.Contains("Azure Resource Graph unavailable. Resource details were read individually.", snapshot.Notices);
+        Assert.Equal(20, replay.Requests.Count(request => request.StartsWith("resource show ", StringComparison.Ordinal)));
+        Assert.Equal(expected.Resources, snapshot.Resources);
+        Assert.Equal(expected.Connections, snapshot.Connections);
+    }
+
+    [Fact]
+    public async Task Links_managed_identities_to_the_resources_their_role_assignments_cover()
+    {
+        var snapshot = await new AzureCliReplay().CaptureAsync(CancellationToken.None);
+
+        Assert.Equal([
+            new Connection(Find(snapshot, "fulfillment-worker").Id, Find(snapshot, "sb-northstar-orders").Id, ConnectionKind.Access,
+                "Azure Service Bus Data Receiver", EvidenceSource.Azure, "Microsoft.Authorization/roleAssignments/bbbbbbbb-0000-4000-8000-000000000002"),
+            new Connection(Find(snapshot, "id-northstar-commerce").Id, Find(snapshot, "stnorthstarevidence").Id, ConnectionKind.Access,
+                "Storage Blob Data Contributor", EvidenceSource.Azure, "Microsoft.Authorization/roleAssignments/bbbbbbbb-0000-4000-8000-000000000001")
+        ], snapshot.Connections.Where(link => link.Kind == ConnectionKind.Access).OrderBy(link => link.Channel, StringComparer.Ordinal));
+        // Assignments at other scopes add no resources. The resource group grant has no single target resource.
+        Assert.Single(snapshot.Resources, resource => resource.Type == "Microsoft.Authorization/roleAssignments");
+    }
+
+    [Theory]
+    [InlineData(null, "application=orders, environment=production", "application=orders, environment=production")]
+    [InlineData("*", "application=orders, environment=production, owner=orders-team@example.test", "application=orders, environment=production")]
+    [InlineData("OWNER", "owner=orders-team@example.test", null)]
+    [InlineData("none", null, null)]
+    public async Task Captures_only_the_allowed_tag_keys_for_resources_and_groups(string? keys, string? resourceTags, string? groupTags)
+    {
+        var snapshot = await new AzureCliReplay { Options = new() { Tags = TagFilter.Parse(keys) } }.CaptureAsync(CancellationToken.None);
+
+        Assert.Equal(resourceTags, Find(snapshot, "order-routing-api").Tags?.ToString());
+        Assert.Equal(groupTags, Assert.Single(snapshot.Groups, group => group.Name == "rg-northstar-messaging").Tags?.ToString());
+    }
+
+    [Fact]
+    public async Task Collects_several_subscriptions_by_name_or_id_and_keeps_their_groups_apart()
+    {
+        const string shared = "22222222-2222-4222-8222-222222222222";
+        var replay = new AzureCliReplay { Options = new() { Subscriptions = ["northstar distribution | simulated azure", shared, shared] } };
+        var snapshot = await replay.CaptureAsync(CancellationToken.None);
+
+        Assert.True(snapshot.IsValid());
+        Assert.Equal(["11111111-1111-4111-8111-111111111111", shared], snapshot.SubscriptionIds);
+        Assert.Equal("Northstar Distribution | Simulated Azure + 1 more", snapshot.Title);
+        Assert.Equal(8, snapshot.Groups.Length);
+        Assert.Contains(snapshot.Groups, group => group.Key == ArmScope.ResourceGroupKey(shared, "rg-northstar-shared-connectivity"));
+        var transit = Find(snapshot, "shared-transit-vnet");
+        Assert.False(transit.External);
+        Assert.Equal("environment=shared", transit.Tags?.ToString());
+        Assert.Contains(snapshot.Connections, link => link.To == transit.Id && link.Channel == "VNet peering");
+        Assert.Equal(3, replay.Requests.Count(request => request.StartsWith("rest --method post ", StringComparison.Ordinal)));
+        Assert.Single(replay.Requests, request => request == $"group list --subscription {shared}");
+        Assert.DoesNotContain(snapshot.Notices, notice => notice.Contains("Shared Network", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public async Task Rejects_a_subscription_that_azure_cli_does_not_know()
+    {
+        var replay = new AzureCliReplay { Options = new() { Subscriptions = ["Unknown subscription"] } };
+
+        var error = await Assert.ThrowsAsync<InvalidOperationException>(() => replay.CaptureAsync(CancellationToken.None));
+        Assert.Equal("Subscription 'Unknown subscription' is not available to Azure CLI.", error.Message);
+        Assert.Equal(["account list"], replay.Requests);
     }
 
     private static TopologyResource Find(AzureSnapshot snapshot, string name) =>
