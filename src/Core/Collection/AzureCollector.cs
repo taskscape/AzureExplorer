@@ -82,6 +82,30 @@ public sealed class AzureCollector(ReadAzureCli read, int parallelism, Collector
             ["Microsoft.App/containerApps"] = ["revisions"]
         };
 
+    // Some account kinds offer only part of their type's child collections, and Azure answers the others with an
+    // error such as FeatureNotSupportedForAccount. Those collections are not read, so they add no notice. An unknown
+    // kind is read in full.
+    public static bool SupportsChildCollection(string parentType, string? kind, string collection)
+    {
+        if (string.IsNullOrEmpty(kind))
+            return true;
+        if (parentType.Equals("Microsoft.Storage/storageAccounts", StringComparison.OrdinalIgnoreCase))
+        {
+            if (kind.Equals("BlobStorage", StringComparison.OrdinalIgnoreCase) || kind.Equals("BlockBlobStorage", StringComparison.OrdinalIgnoreCase))
+                return collection.Equals("blobServices", StringComparison.OrdinalIgnoreCase);
+            if (kind.Equals("FileStorage", StringComparison.OrdinalIgnoreCase))
+                return collection.Equals("fileServices", StringComparison.OrdinalIgnoreCase);
+        }
+        else if (parentType.Equals("Microsoft.DocumentDB/databaseAccounts", StringComparison.OrdinalIgnoreCase))
+        {
+            if (kind.Equals("MongoDB", StringComparison.OrdinalIgnoreCase))
+                return collection.Equals("mongodbDatabases", StringComparison.OrdinalIgnoreCase);
+            if (kind.Equals("GlobalDocumentDB", StringComparison.OrdinalIgnoreCase))
+                return collection.Equals("sqlDatabases", StringComparison.OrdinalIgnoreCase);
+        }
+        return true;
+    }
+
     private readonly CollectorOptions settings = options ?? new CollectorOptions();
 
     // Only the names of changed properties are kept, never their values.
@@ -204,7 +228,7 @@ public sealed class AzureCollector(ReadAzureCli read, int parallelism, Collector
 
             await Parallel.ForEachAsync(pending, options, async (parent, token) =>
             {
-                foreach (var collection in ChildCollections[parent.Type])
+                foreach (var collection in ChildCollections[parent.Type].Where(child => SupportsChildCollection(parent.Type, parent.Kind, child)))
                 {
                     try
                     {

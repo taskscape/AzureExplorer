@@ -201,6 +201,42 @@ public sealed class CollectorTests
         static JsonElement Rename(JsonElement element) => JsonDocument.Parse(element.GetRawText().Replace(original, copy)).RootElement.Clone();
     }
 
+    [Fact]
+    public async Task Reads_only_the_blob_service_of_a_blob_only_storage_account()
+    {
+        // Azure answers file, queue and table requests on a blob-only account with FeatureNotSupportedForAccount.
+        var replay = new AzureCliReplay();
+        var collector = new AzureCollector(async (token, arguments) =>
+        {
+            var result = await replay.ReadAsync(token, arguments);
+            return JsonDocument.Parse(result.GetRawText().Replace("\"StorageV2\"", "\"BlockBlobStorage\"")).RootElement.Clone();
+        }, 6);
+
+        var snapshot = await collector.CollectAsync(CancellationToken.None);
+
+        Assert.Equal("BlockBlobStorage", Find(snapshot, "stnorthstarevidence").Kind);
+        Assert.Equal("Microsoft.Storage/storageAccounts/blobServices/containers", Find(snapshot, "dispatch-evidence").Type);
+        Assert.DoesNotContain(snapshot.Resources, resource => resource.Name == "warehouse-exports");
+        Assert.DoesNotContain(replay.Requests, request => request.Contains("/fileServices", StringComparison.Ordinal) ||
+            request.Contains("/queueServices", StringComparison.Ordinal) || request.Contains("/tableServices", StringComparison.Ordinal));
+        Assert.DoesNotContain(snapshot.Notices, notice => notice.Contains("Microsoft.Storage", StringComparison.Ordinal));
+    }
+
+    [Theory]
+    [InlineData("Microsoft.Storage/storageAccounts", "StorageV2", "tableServices", true)]
+    [InlineData("Microsoft.Storage/storageAccounts", "BlockBlobStorage", "blobServices", true)]
+    [InlineData("Microsoft.Storage/storageAccounts", "blobstorage", "queueServices", false)]
+    [InlineData("Microsoft.Storage/storageAccounts", "FileStorage", "fileServices", true)]
+    [InlineData("Microsoft.Storage/storageAccounts", "FileStorage", "blobServices", false)]
+    [InlineData("Microsoft.Storage/storageAccounts", null, "fileServices", true)]
+    [InlineData("Microsoft.DocumentDB/databaseAccounts", "GlobalDocumentDB", "sqlDatabases", true)]
+    [InlineData("Microsoft.DocumentDB/databaseAccounts", "GlobalDocumentDB", "mongodbDatabases", false)]
+    [InlineData("Microsoft.DocumentDB/databaseAccounts", "MongoDB", "mongodbDatabases", true)]
+    [InlineData("Microsoft.DocumentDB/databaseAccounts", "MongoDB", "sqlDatabases", false)]
+    [InlineData("Microsoft.Web/sites", "BlockBlobStorage", "slots", true)]
+    public void Reads_only_the_child_collections_an_account_kind_supports(string type, string? kind, string collection, bool supported) =>
+        Assert.Equal(supported, AzureCollector.SupportsChildCollection(type, kind, collection));
+
     [Theory]
     [InlineData("/subscriptions/11111111-1111-4111-8111-111111111111/resourceGroups/rg/providers/Microsoft.Storage/storageAccounts/stcontoso",
         "stcontoso")]
