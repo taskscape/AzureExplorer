@@ -1,11 +1,17 @@
 using System.Text.Json;
 using AzureArchitecture.Collector;
 using AzureArchitecture.Topology;
+using Microsoft.Extensions.Logging;
 
 const string Usage = "Usage: Collector [--output <snapshot.json>] [--watch <seconds>] [--parallelism <1–16>]\n" +
     "                 [--subscription <id or name>]... [--management-group <id>] [--tag-keys <key,key|*|none>]\n" +
     "                 [--history <0–10000>] [--cost-days <0–365>] [--change-days <0–14>] [--telemetry-days <0–30>]\n" +
-    "                 [--transport <http|cli>]";
+    "                 [--transport <http|cli>] [--timeout <1–240 minutes>]\n" +
+    "                 [--log-level <trace|debug|information|warning|error|none>] [--log-format <text|json>]\n" +
+    "Exit codes: 0 saved, 1 failed, 2 invalid arguments, 3 Azure CLI needs a new sign-in,\n" +
+    "            4 Azure was throttling, unreachable or too slow (try again later).";
+
+const int Failed = 1, InvalidArguments = 2, SignInRequired = 3, TryLater = 4;
 
 if (args.Contains("--help") || args.Contains("-h"))
 {
@@ -24,6 +30,9 @@ var costDays = 0;
 var changeDays = 0;
 var telemetryDays = 0;
 var transport = "http";
+var timeoutMinutes = 30;
+var logLevel = LogLevel.Warning;
+var logFormat = "text";
 for (var index = 0; index < args.Length; index += 2)
 {
     if (index + 1 < args.Length)
@@ -42,12 +51,32 @@ for (var index = 0; index < args.Length; index += 2)
             case "--change-days" when int.TryParse(value, out changeDays) && changeDays is >= 0 and <= AzureCollector.MaximumChangeDays: continue;
             case "--telemetry-days" when int.TryParse(value, out telemetryDays) && telemetryDays is >= 0 and <= ObservedCalls.MaximumDays: continue;
             case "--transport" when value is "http" or "cli": transport = value; continue;
+            case "--timeout" when int.TryParse(value, out timeoutMinutes) && timeoutMinutes is >= 1 and <= 240: continue;
+            case "--log-level" when Enum.TryParse(value, ignoreCase: true, out logLevel) && Enum.IsDefined(logLevel): continue;
+            case "--log-format" when value is "text" or "json": logFormat = value; continue;
         }
     }
 
     Console.Error.WriteLine("Invalid arguments. Use --help for usage. The minimum watch interval is 15 seconds.");
-    return 2;
+    return InvalidArguments;
 }
+
+// Log lines go to standard error, so standard output keeps only the one-line result of each capture.
+using var logging = LoggerFactory.Create(builder =>
+{
+    builder.SetMinimumLevel(logLevel);
+    if (logFormat == "json")
+        builder.AddJsonConsole(options => options.IncludeScopes = true);
+    else
+        builder.AddSimpleConsole(options =>
+        {
+            options.SingleLine = true;
+            options.IncludeScopes = logLevel <= LogLevel.Debug;
+            options.TimestampFormat = "HH:mm:ss ";
+        });
+    builder.AddConsole(options => options.LogToStandardErrorThreshold = LogLevel.Trace);
+});
+var log = logging.CreateLogger("Collector");
 
 using var stopping = new CancellationTokenSource();
 Console.CancelKeyPress += (_, eventArgs) =>
@@ -59,13 +88,13 @@ Console.CancelKeyPress += (_, eventArgs) =>
 try
 {
     output = Path.GetFullPath(output);
-    using var rest = transport == "http" ? new AzureRestTransport() : null;
-    ReadAzureCli read = rest is not null ? rest.ReadAsync : new AzureCli().ReadAsync;
+    using var rest = transport == "http" ? new AzureRestTransport(logger: logging.CreateLogger<AzureRestTransport>()) : null;
+    ReadAzureCli read = rest is not null ? rest.ReadAsync : new AzureCli(logging.CreateLogger<AzureCli>()).ReadAsync;
     var collector = new AzureCollector(read, parallelism, new CollectorOptions
     {
         Subscriptions = subscriptions, ManagementGroup = managementGroup, Tags = tags, Costs = costDays > 0, CostDays = Math.Max(1, costDays),
-        ChangeDays = changeDays, TelemetryDays = telemetryDays
-    });
+        ChangeDays = changeDays, TelemetryDays = telemetryDays, Timeout = TimeSpan.FromMinutes(timeoutMinutes)
+    }, logging.CreateLogger<AzureCollector>());
     do
     {
         try
@@ -80,12 +109,16 @@ try
             foreach (var notice in snapshot.Notices)
                 Console.Error.WriteLine(notice);
         }
-        catch (Exception error) when (error is IOException or UnauthorizedAccessException or JsonException or InvalidOperationException)
+        catch (Exception error) when (error is not OperationCanceledException || !stopping.IsCancellationRequested)
         {
-            Console.Error.WriteLine(error is AzureSignInException ? $"Snapshot failed. {error.Message}"
-                : $"Snapshot failed. Check Azure CLI sign-in, permissions and the output path. ({error.Message})");
+            // Anything a capture throws ends that capture, not the watch.
+            Console.Error.WriteLine("Snapshot failed. " + Explain(error));
+            if (error is not (IOException or UnauthorizedAccessException or JsonException or InvalidOperationException))
+                log.LogError(error, "Unexpected failure while capturing or saving the snapshot.");
+            else
+                log.LogDebug(error, "Snapshot failed.");
             if (interval == 0)
-                return 1;
+                return ExitCode(error);
         }
 
         if (interval > 0)
@@ -101,5 +134,22 @@ catch (OperationCanceledException) when (stopping.IsCancellationRequested)
 catch (Exception error) when (error is IOException or InvalidOperationException or ArgumentException or UnauthorizedAccessException)
 {
     Console.Error.WriteLine(error.Message);
-    return 1;
+    return Failed;
 }
+
+static string Explain(Exception error) => error switch
+{
+    AzureSignInException or AzureCaptureTimeoutException => error.Message,
+    AzureRequestException { Transient: true } request => request.Explanation + " Try again later.",
+    AzureRequestException request => $"{request.Explanation} Check Azure CLI sign-in, permissions and the output path.",
+    IOException or UnauthorizedAccessException or JsonException or InvalidOperationException =>
+        $"Check Azure CLI sign-in, permissions and the output path. ({error.Message})",
+    _ => $"An unexpected {error.GetType().Name} occurred. Run with --log-level debug for details."
+};
+
+static int ExitCode(Exception error) => error switch
+{
+    AzureSignInException => SignInRequired,
+    AzureCaptureTimeoutException or AzureRequestException { Transient: true } => TryLater,
+    _ => Failed
+};

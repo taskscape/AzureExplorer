@@ -211,8 +211,13 @@ public sealed class TransportTests
         var id = $"/subscriptions/{subscription}/resourceGroups/rg-northstar-commerce/providers/Microsoft.Web/sites/order-routing-api";
         string[] command = ["resource", "show", "--ids", id, "--subscription", subscription];
 
-        await Assert.ThrowsAsync<InvalidOperationException>(() => transport.ReadAsync(CancellationToken.None, command));
+        var refused = await Assert.ThrowsAsync<AzureRequestException>(() => transport.ReadAsync(CancellationToken.None, command));
         var resource = await transport.ReadAsync(CancellationToken.None, command);
+
+        // A refusal is not retried and is not mistaken for a transient failure.
+        Assert.Equal(403, refused.Status);
+        Assert.False(refused.Transient);
+        Assert.Equal(1, refused.Attempts);
 
         Assert.Equal(id, resource.GetProperty("id").GetString(), ignoreCase: true);
         Assert.Equal(2, http.Requests.Count(request => request.EndsWith("/providers/Microsoft.Web?api-version=2021-04-01", StringComparison.Ordinal)));
@@ -246,7 +251,10 @@ public sealed class TransportTests
         Assert.Equal(expected.Groups, snapshot.Groups);
         Assert.Equal(expected.Resources, snapshot.Resources);
         Assert.Equal(expected.Connections, snapshot.Connections);
-        Assert.Equal(expected.Notices, snapshot.Notices);
+        // Over HTTPS each notice also says what Azure answered.
+        const string reason = " Azure Resource Manager answered HTTP 404 (NotFound).";
+        Assert.All(snapshot.Notices, notice => Assert.EndsWith(reason, notice, StringComparison.Ordinal));
+        Assert.Equal(expected.Notices, snapshot.Notices.Select(notice => notice[..^reason.Length]));
         Assert.Equal(expected.Costs!.Resources, snapshot.Costs!.Resources);
         Assert.Equal(expected.Recommendations, snapshot.Recommendations);
         Assert.Equal(["account list", "cloud show",

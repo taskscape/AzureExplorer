@@ -2,15 +2,21 @@ using System.ComponentModel;
 using System.Diagnostics;
 using System.Text;
 using System.Text.Json;
+using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Logging.Abstractions;
 
 namespace AzureArchitecture.Collector;
 
-public sealed class AzureCli
+public sealed class AzureCli(ILogger? logger = null)
 {
+    private const int TimeoutSeconds = 75;
     private readonly string executable = FindExecutable();
+    private readonly ILogger logger = logger ?? NullLogger.Instance;
 
     public async Task<JsonElement> ReadAsync(CancellationToken cancellationToken, params string[] arguments)
     {
+        // Only the command's first two words are logged. The rest can hold a query or a request body.
+        var command = string.Join(' ', arguments.Take(2));
         arguments = [..arguments, "--output", "json", "--only-show-errors"];
         var start = new ProcessStartInfo(executable)
         {
@@ -43,6 +49,7 @@ public sealed class AzureCli
             start.ArgumentList.Add(argument);
 
         using var process = new Process { StartInfo = start };
+        var started = Stopwatch.GetTimestamp();
         try
         {
             process.Start();
@@ -53,7 +60,7 @@ public sealed class AzureCli
         }
 
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-        timeout.CancelAfter(TimeSpan.FromSeconds(75));
+        timeout.CancelAfter(TimeSpan.FromSeconds(TimeoutSeconds));
         var output = process.StandardOutput.ReadToEndAsync(timeout.Token);
         var errors = process.StandardError.ReadToEndAsync(timeout.Token);
         try
@@ -65,12 +72,27 @@ public sealed class AzureCli
             if (!process.HasExited)
                 process.Kill(entireProcessTree: true);
             cancellationToken.ThrowIfCancellationRequested();
-            throw new InvalidOperationException($"Azure CLI {arguments[0]} {arguments[1]} timed out.");
+            AzureLog.CliTimedOut(this.logger, command, TimeoutSeconds);
+            throw new InvalidOperationException($"Azure CLI {command} timed out.");
         }
 
+        var elapsed = (long)Stopwatch.GetElapsedTime(started).TotalMilliseconds;
         if (process.ExitCode != 0)
-            throw AzureSignInException.FromCliError(await errors) ??
-                new InvalidOperationException($"Azure CLI {arguments[0]} {arguments[1]} returned exit code {process.ExitCode}.");
+        {
+            // Only Azure's error code is kept from the CLI's error output, which can also name the signed-in account.
+            var text = await errors;
+            var code = AzureRequestException.ReadCliErrorCode(text);
+            if (AzureSignInException.FromCliError(text) is { } signIn)
+            {
+                AzureLog.CliSignIn(this.logger, command, signIn.Message);
+                throw signIn;
+            }
+            AzureLog.CliFailed(this.logger, command, process.ExitCode, elapsed, code);
+            throw new AzureRequestException(
+                $"Azure CLI {command} returned exit code {process.ExitCode}{(code is null ? "" : $" ({code})")}.",
+                "Azure CLI", null, code, null, null, 1, transient: false);
+        }
+        AzureLog.CliCompleted(this.logger, command, elapsed);
 
         try
         {
@@ -79,7 +101,7 @@ public sealed class AzureCli
         }
         catch (JsonException)
         {
-            throw new InvalidOperationException($"Azure CLI {arguments[0]} {arguments[1]} returned invalid JSON.");
+            throw new InvalidOperationException($"Azure CLI {command} returned invalid JSON.");
         }
     }
 
