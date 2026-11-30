@@ -12,6 +12,7 @@ internal sealed class SimulationHost(WebApplication app, TemporaryDirectory dire
 {
     public string Address => app.Urls.Single();
     public TopologyRefreshService RefreshService => app.Services.GetRequiredService<TopologyRefreshService>();
+    public DocumentAnalysisReplay OpenAi => app.Services.GetRequiredService<DocumentAnalysisReplay>();
 
     public static async Task<SimulationHost> StartAsync(int port, CancellationToken cancellationToken,
         bool includeSnapshot = true, bool autoAnalyse = true, bool seedHistory = false,

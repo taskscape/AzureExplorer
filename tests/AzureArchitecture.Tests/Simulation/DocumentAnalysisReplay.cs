@@ -14,6 +14,9 @@ internal sealed class DocumentAnalysisReplay : HttpMessageHandler
 
     public ConcurrentQueue<string> Requests { get; } = new();
 
+    // Documents, by file name, whose analysis OpenAI refuses because the account has no quota left.
+    public ConcurrentDictionary<string, bool> OutOfQuota { get; } = new(StringComparer.Ordinal);
+
     // The address and credentials every request must carry. The defaults match the OpenAI platform.
     public string ExpectedUri { get; init; } = "https://api.openai.com/v1/responses";
     public Func<HttpRequestMessage, bool> Authorized { get; init; } = static request =>
@@ -33,6 +36,11 @@ internal sealed class DocumentAnalysisReplay : HttpMessageHandler
         using var input = JsonDocument.Parse(body.RootElement.GetProperty("input").GetString()!);
         var file = input.RootElement.GetProperty("file").GetString()!.Replace('\\', '/');
         Requests.Enqueue(file);
+        if (OutOfQuota.ContainsKey(file))
+            return new HttpResponseMessage(HttpStatusCode.TooManyRequests)
+            {
+                Content = new StringContent("""{"error":{"message":"You exceeded your current quota.","type":"insufficient_quota","code":"insufficient_quota"}}""")
+            };
         var inventory = input.RootElement.GetProperty("inventory").EnumerateArray().ToArray();
         var result = JsonNode.Parse(responses.GetProperty(file).GetRawText())!;
         foreach (var link in result["links"]!.AsArray())

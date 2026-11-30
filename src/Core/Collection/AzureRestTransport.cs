@@ -289,31 +289,11 @@ public sealed class AzureRestTransport : IDisposable
         }
     }
 
-    // Exponential backoff with jitter, so parallel readers that failed together don't retry together.
-    private TimeSpan Backoff(int attempt)
-    {
-        var ceiling = Math.Min(MaxRetryDelay.TotalMilliseconds, 500 * Math.Pow(2, attempt - 1));
-        return TimeSpan.FromMilliseconds(ceiling / 2 + Random.Shared.NextDouble() * ceiling / 2);
-    }
+    private TimeSpan Backoff(int attempt) => RetryTiming.Backoff(attempt, MaxRetryDelay);
 
-    // How long Azure asked to wait: Retry-After, the millisecond variants some services send, or for Resource Graph
-    // the time until the user's quota resets. Without any of them, the backoff.
-    private (TimeSpan Delay, string Source) RetryDelay(HttpResponseMessage response, int attempt)
-    {
-        TimeSpan? asked = response.Headers.RetryAfter?.Delta ??
-            (response.Headers.RetryAfter?.Date is { } date ? date - DateTimeOffset.UtcNow : null);
-        var source = "Retry-After";
-        if (asked is null && (Header(response, "retry-after-ms") ?? Header(response, "x-ms-retry-after-ms")) is { } milliseconds &&
-            double.TryParse(milliseconds, NumberStyles.Float, CultureInfo.InvariantCulture, out var value) && value is >= 0 and < 1e9)
-            (asked, source) = (TimeSpan.FromMilliseconds(value), "retry-after-ms");
-        if (asked is null && response.StatusCode == HttpStatusCode.TooManyRequests &&
-            Header(response, "x-ms-user-quota-resets-after") is { } resets &&
-            TimeSpan.TryParse(resets, CultureInfo.InvariantCulture, out var reset))
-            (asked, source) = (reset, "quota reset");
-        if (asked is { } delay)
-            return (delay < TimeSpan.Zero ? TimeSpan.Zero : delay, source);
-        return (Backoff(attempt), "backoff");
-    }
+    // How long Azure asked to wait, or without that, the backoff.
+    private (TimeSpan Delay, string Source) RetryDelay(HttpResponseMessage response, int attempt) =>
+        RetryTiming.Requested(response) ?? (Backoff(attempt), "backoff");
 
     private async Task WaitForPauseAsync(string service, CancellationToken cancellationToken)
     {
@@ -342,8 +322,7 @@ public sealed class AzureRestTransport : IDisposable
         }
     }
 
-    private static string? Header(HttpResponseMessage response, string name) =>
-        response.Headers.TryGetValues(name, out var values) && values.FirstOrDefault() is { Length: > 0 and <= 200 } value ? value : null;
+    private static string? Header(HttpResponseMessage response, string name) => RetryTiming.Header(response, name);
 
     private async Task<CloudEndpoints> CloudAsync(CancellationToken cancellationToken)
     {
