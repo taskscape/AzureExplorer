@@ -20,7 +20,7 @@
             <div class="graph-layer" style="width:@(chart.Width)px;height:@(chart.Height)px;transform:scale(@MapLayout.Number(zoom));">
                 <svg class="graph-edges" width="@chart.Width" height="@chart.Height" aria-hidden="true">
                     <defs>
-                        @foreach (var style in new[] { "dependency", "reference", "flow", "documented", "access", "removed" })
+                        @foreach (var style in new[] { "dependency", "reference", "flow", "documented", "access", "observed", "removed" })
                         {
                             <marker id="@($"arrow-{style}")" class="@style" orient="auto" markerWidth="7" markerHeight="7" refX="5" refY="3">
                                 <path d="M0,0 L6,3 L0,6" />
@@ -75,6 +75,10 @@
         <span><i class="legend-line dependency"></i>Azure dependency</span>
         <span><i class="legend-line flow"></i>Azure data path</span>
         <span><i class="legend-line access"></i>Identity access</span>
+        @if (Index.Snapshot?.Telemetry is not null)
+        {
+            <span><i class="legend-line observed"></i>Observed calls</span>
+        }
         @if (Model.Options.ShowReferences)
         {
             <span><i class="legend-line reference"></i>ARM reference</span>

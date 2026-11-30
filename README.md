@@ -5,6 +5,7 @@ Azure Topology is a local .NET 10 solution with a C# collector and a Blazor Serv
 Beyond the map, the visualiser answers these questions:
 
 - **What breaks if this changes?** Trace what depends on a resource, what it relies on, or its nearest neighbours.
+- **Which apps actually call what?** With Application Insights calls turned on, the map shows the databases, queues, storage and APIs each app called, with how often and how many calls failed.
 - **What is reachable from the internet?** The security review lists exposed resources, settings that weaken security, and Defender for Cloud and Azure Advisor security recommendations.
 - **What would a zone outage take down?** Resilience ranks resources by how many others depend on them and flags those in a single zone or without zone redundancy.
 - **What are we paying for that nothing uses?** Cleanup lists unattached disks, App Service plans without apps and other unused resources with their cost, empty resource groups and Advisor cost recommendations.
@@ -43,6 +44,7 @@ dotnet run --project src/Collector -- --output data/snapshot.json --watch 60
 | `--history <count>` | `100` | Earlier captures to keep for comparison. `0` disables the history. |
 | `--cost-days <0–365>` | `0` | Collect actual cost per resource for this many complete days. `0` skips cost collection. |
 | `--change-days <0–14>` | `0` | Keep this many days of Azure change history, naming who changed each resource. `0` skips it. |
+| `--telemetry-days <0–30>` | `0` | Read this many days of the calls Application Insights recorded between resources. `0` skips them. |
 | `--parallelism <1–16>` | `6` | Concurrent Azure requests |
 | `--transport <http\|cli>` | `http` | `http` calls Azure Resource Manager directly with a token from Azure CLI. `cli` starts Azure CLI for every request. |
 | `--watch <seconds>` | single capture | Repeat the capture after this pause, at least 15 seconds |
@@ -61,7 +63,7 @@ You can also capture from the browser. **Refresh Azure** runs the same collectio
 
 The collector reads the inventory and the resource groups with paged [Azure Resource Graph](https://learn.microsoft.com/en-us/azure/governance/resource-graph/overview) queries. A large inventory takes a few requests instead of one request per resource. Resources returned without provider properties are read individually. If Resource Graph cannot be read, the collector lists the groups and every resource per subscription, reads each resource, and adds a capture notice. Resource Graph can lag a few minutes behind recent changes.
 
-By default the collector sends its requests to Azure Resource Manager over HTTPS. Azure CLI runs only to list your accounts, read the configured cloud's endpoints and get an access token for each tenant, and the token is reused until shortly before it expires. Throttled or briefly unavailable requests are retried, honouring `Retry-After`. Requests are only sent to the cloud's Resource Manager host, so a continuation link can't send the token anywhere else. `--transport cli` restores the earlier behaviour of one Azure CLI process per request.
+By default the collector sends its requests to Azure Resource Manager over HTTPS. Azure CLI runs only to list your accounts, read the configured cloud's endpoints and get an access token for each tenant, and the token is reused until shortly before it expires. Throttled or briefly unavailable requests are retried, honouring `Retry-After`. Requests are only sent to the cloud's Resource Manager host, so a continuation link can't send the token anywhere else. The one exception is Application Insights calls, which are read from the cloud's Log Analytics host, as Azure CLI reports it, with a separate token that is only ever sent there. `--transport cli` restores the earlier behaviour of one Azure CLI process per request.
 
 With `--management-group`, Resource Graph lists the enabled subscriptions below the group and the inventory is read at management group scope. The identity needs Reader on the management group.
 
@@ -78,7 +80,9 @@ Relationships come from explicit ARM IDs in resource properties, known configura
 - **Costs.** With `--cost-days`, the collector asks [Cost Management](https://learn.microsoft.com/en-us/rest/api/cost-management/query/usage) for actual cost per resource over that many complete days. The identity needs **Cost Management Reader**. If cost data is refused, the capture continues and adds a notice.
 - **Change history.** With `--change-days`, the collector reads that many days of [Resource Graph change history](https://learn.microsoft.com/azure/governance/resource-graph/changes/get-resource-changes), which Azure keeps for 14 days. Each change keeps its time, type, the identity and client that made it, and the names of the changed properties. Property values are never kept. The identity can be a person's sign-in name, so change history is off by default. The newest 5,000 changes are read.
 
-The map reflects configuration and documentation. Request traces, traffic volume, data-plane objects and application-level calls without supporting evidence require additional data sources.
+- **Application Insights calls.** With `--telemetry-days`, the collector queries each Log Analytics workspace that a captured Application Insights resource sends to, and sums the dependency calls recorded in that many days by caller, dependency type and target. The caller is matched by its cloud role name, which App Service, Functions and Container Apps set to the resource name. The target is matched by the Azure host name it was called on, such as `<server>.database.windows.net` or `<namespace>.servicebus.windows.net`, and down to a database, queue, topic or event hub when the call names one. Only links between captured resources are kept, with their call and failure counts. Calls to anything else are counted but never named, because their targets can be any host or IP address. SQL statements, URLs and other call data are never read. The identity needs Reader or **Log Analytics Reader** on the workspaces. A workspace that refuses the query adds a notice.
+
+The map reflects configuration, documentation and, when collected, observed calls. Calls from apps without Application Insights, or whose role name isn't the resource name, need documentation to appear.
 
 ## Run the tests and open the simulated topology
 
@@ -87,15 +91,15 @@ The map reflects configuration and documentation. Request traces, traffic volume
 ./scripts/showtests.ps1 -OpenBrowser
 ```
 
-The test script builds the xUnit project, installs Playwright's headless Chromium when needed, and runs the collector, transport, security, cost, resilience, cleanup, change history, document analysis, snapshot, layout, chart limit, export, report, sign-in and browser tests. Use `-SkipBrowserInstall` with an existing Playwright Chromium installation, or `-Filter 'FullyQualifiedName~CollectorTests'` to run one test class. The first restore or browser installation can require internet access.
+The test script builds the xUnit project, installs Playwright's headless Chromium when needed, and runs the collector, transport, security, cost, resilience, cleanup, change history, observed call, impact, document analysis, snapshot, layout, chart limit, export, report, sign-in and browser tests. Use `-SkipBrowserInstall` with an existing Playwright Chromium installation, or `-Filter 'FullyQualifiedName~CollectorTests'` to run one test class. The first restore or browser installation can require internet access.
 
-The visualiser script runs the Northstar Distribution example at [http://127.0.0.1:5165](http://127.0.0.1:5165). Use `-Port` to choose another local port or press Ctrl+C to stop the server. The example uses an isolated temporary snapshot, documentation folder, history and analysis cache, with 30 days of simulated cost, 7 days of change history and an earlier capture from the day before. Both scripts replay synthetic Azure CLI, Resource Manager, Resource Graph, Cost Management and model responses. Azure sign-in and an OpenAI key are unnecessary.
+The visualiser script runs the Northstar Distribution example at [http://127.0.0.1:5165](http://127.0.0.1:5165). Use `-Port` to choose another local port or press Ctrl+C to stop the server. The example uses an isolated temporary snapshot, documentation folder, history and analysis cache, with 30 days of simulated cost, 7 days of change history and Application Insights calls, and an earlier capture from the day before. Both scripts replay synthetic Azure CLI, Resource Manager, Resource Graph, Cost Management, Log Analytics and model responses. Azure sign-in and an OpenAI key are unnecessary.
 
 The same suite runs on every push and pull request in [GitHub Actions](.github/workflows/ci.yml).
 
 Start with **Overview** to see the Azure groups and on-premises sites. Open **Warsaw Fulfillment Systems** to trace Service Bus deliveries and inventory deltas in opposite directions. **Resource map** shows the documented order flow between App Service, Service Bus, Container Apps and SQL, and the managed identity access of the commerce identity and the fulfillment worker. Switch to **Azure only** to compare it with the ARM inventory, then restore **Azure + documentation** and select a node to inspect the quoted evidence. Choose **Group by → Tag: application** to see the order and fulfillment workloads. The example includes a simulated SQL elastic pool collection failure so the partial capture notice can be inspected.
 
-Select **sb-northstar-orders** on the resource map and choose **Impact** to see everything that depends on the namespace or receives its messages. Open **Security** to find the Event Hubs namespace that still allows TLS 1.0 and Defender's recommendation for the SQL server, and **Documentation drift** to see the documented order flow that Azure configuration can't confirm. **Resilience** flags the App Service plan that the order API depends on, which has zone redundancy turned off. **Cleanup** finds an App Service plan without apps and an unattached disk, with what they cost. **Changes** compares with the day before: an App Service plan resized in the portal, the SQL server closed to public traffic and a private endpoint added by a pipeline, and a Redis cache deleted, each with who made the change. Open **rg-northstar-commerce** to see the deleted cache and its removed link on the chart.
+Select **sb-northstar-orders** on the resource map and choose **Impact** to see everything that depends on the namespace, sends it orders or receives its messages. The teal arrows are calls Application Insights observed: the fulfillment worker writing to its database and the order API sending to the intake queue. Open **Security** to find the Event Hubs namespace that still allows TLS 1.0 and Defender's recommendation for the SQL server, and **Documentation drift** to see the documented order flow confirmed by observed calls, and the standby route that nothing in Azure confirms. **Resilience** flags the App Service plan that the order API depends on, which has zone redundancy turned off. **Cleanup** finds an App Service plan without apps and an unattached disk, with what they cost. **Changes** compares with the day before: an App Service plan resized in the portal, the SQL server closed to public traffic and a private endpoint added by a pipeline, and a Redis cache deleted, each with who made the change. Open **rg-northstar-commerce** to see the deleted cache and its removed link on the chart.
 
 The [Azure CLI fixtures](tests/AzureArchitecture.Tests/Fixtures/AzureCli) contain the accounts, groups, inventory, resource details, provider metadata, role assignments and definitions, and ARM collection responses for two subscriptions. The test replay serves the inventory as paged Resource Graph results. The [source documents](tests/AzureArchitecture.Tests/Fixtures/Documentation) cover on-premises integration, the order pipeline and recovery procedures. [Simulated analysis responses](tests/AzureArchitecture.Tests/Fixtures/document-analysis.json) supply document quotes and endpoints to the application's evidence validator.
 
@@ -113,9 +117,9 @@ The [Azure CLI fixtures](tests/AzureArchitecture.Tests/Fixtures/AzureCli) contai
 - With costs collected, the summary shows the total for the period. Resource cards show the cost of the resource and its children, group cards the cost of their resources, and the inventory the cost of each resource on its own.
 - **Changes** compares the current capture with an earlier one. See [Compare captures](#compare-captures).
 
-Charts are laid out in layers. Arrows run downwards from a dependent to its dependency where the links allow, and unlinked cards follow in a compact grid. Larger charts use up to eight columns, and charts of over 100 cards up to 40, whichever fits a wide window best. Use **Fit to screen** in the chart footer to see the whole chart, hold Ctrl (or Cmd) and scroll to zoom around the pointer, and drag the background to pan. Each arrow has a relationship label. The arrow points from dependent to dependency for a dependency, from sender to receiver for a flow, from the identity holder to the accessed resource for managed identity access, and from the containing property to its target for a generic ARM reference.
+Charts are laid out in layers. Arrows run downwards from a dependent to its dependency where the links allow, and unlinked cards follow in a compact grid. Larger charts use up to eight columns, and charts of over 100 cards up to 40, whichever fits a wide window best. Use **Fit to screen** in the chart footer to see the whole chart, hold Ctrl (or Cmd) and scroll to zoom around the pointer, and drag the background to pan. Each arrow has a relationship label. The arrow points from dependent to dependency for a dependency, from sender to receiver for a flow, from the identity holder to the accessed resource for managed identity access, from the caller to what it called for observed calls, and from the containing property to its target for a generic ARM reference. Observed calls are labelled with their dependency type and call count.
 
-**Data flow only** hides everything except data flows. Generic ARM references, such as dashboard tiles and alert scopes, are hidden until you tick **ARM references**. The inspector gives the exact Azure property, the role assignment or a cited document excerpt, the resource's captured tags, and an **Open in Azure portal** link in the directory that owns the subscription.
+**Data flow only** hides everything except data flows and observed calls. Generic ARM references, such as dashboard tiles and alert scopes, are hidden until you tick **ARM references**. The inspector gives the exact Azure property, the role assignment, the Application Insights resource and call counts, or a cited document excerpt, the resource's captured tags, and an **Open in Azure portal** link in the directory that owns the subscription.
 
 The address bar records the view, the open group or resource, the selection, the search and the filters. Bookmark or share a link to return to the same view, and use the browser's Back and Forward buttons to retrace your steps.
 
@@ -129,11 +133,11 @@ A chart draws at most 250 cards, so a large estate stays quick to draw and can b
 
 Select a resource and choose a trace in the inspector:
 
-- **Impact** shows everything that depends on it or receives data from it, directly or through others. It answers "what is affected if this fails or changes?"
-- **Dependencies** shows everything it depends on or receives data from.
+- **Impact** shows everything that depends on it, sends it data or receives its data, directly or through others. It answers "what is affected if this fails or changes?"
+- **Dependencies** shows everything it relies on: what it depends on, sends data to or receives data from.
 - **Neighbourhood** shows everything connected to it in either direction, one step away by default. Use it to explore a large estate one resource at a time.
 
-A dependency arrow points at what is relied on, but a data flow points at its receiver, so Impact follows dependencies backwards and data flows forwards. The trace runs on the resource map, which contains every resource. Selecting a group on the overview traces at group level. **Depth** limits how many steps the trace follows, and the inspector lists every reached node with its distance. The trace follows the shown relationships, so **Data flow only**, **ARM references** and the documentation switch change what it can reach.
+A dependency arrow points at what is relied on, but a data flow points at its receiver. Impact therefore follows dependencies backwards to their dependents and data flows in both directions: when a database fails, the receivers of its data lose their input and the apps writing to it can't deliver. Some flows are followed forwards only, because their sender carries on when the receiver fails: monitoring, diagnostics and alerts, deliveries from a message broker such as Service Bus, Event Hubs or Event Grid, which holds messages until the receiver is back, and data read from a store such as Storage, SQL, Cosmos DB or Key Vault. A receiver that only lost its input is still running, so the trace continues from it only to what it sends on, not to its dependents or its other senders. Dependencies follows the same rules in reverse. Observed calls are dependencies of the caller on what it called. The trace runs on the resource map, which contains every resource. Selecting a group on the overview traces at group level. **Depth** limits how many steps the trace follows, and the inspector lists every reached node with its distance. The trace follows the shown relationships, so **Data flow only**, **ARM references** and the documentation switch change what it can reach.
 
 ## Security review
 
@@ -156,8 +160,9 @@ Below the findings, the view lists unhealthy Defender for Cloud assessments and 
 - **Single zone:** the resource is pinned to one availability zone.
 - **Not zone-redundant:** zone redundancy is turned off, or a storage account uses an LRS or GRS SKU.
 - **Not determined:** nothing was captured. Nothing is assumed, and services that are zone-redundant by default in some regions are reported this way.
+- **Not applicable:** zones don't apply. Child resources run where their parent runs, unless they have a zone setting of their own. Virtual networks, network security groups, route tables, DNS zones and managed identities span every zone of their region, Front Door, CDN and Traffic Manager are global, and governance resources aren't placed anywhere.
 
-**Dependents** counts the resources affected if a resource fails: everything that depends on it or receives its data, directly or through others, as [Impact](#trace-impact) traces it on the resource map with the default filters. The view lists resources in a single zone or without zone redundancy that others depend on, the most depended-on resources overall, and Advisor reliability recommendations. **Trace impact** opens the trace on the resource map.
+**Dependents** counts the resources affected if a resource fails: everything that depends on it, sends it data or receives its data, directly or through others, as [Impact](#trace-impact) traces it on the resource map with the default filters. The view lists resources in a single zone or without zone redundancy that others depend on, the most depended-on resources overall, and Advisor reliability recommendations. **Trace impact** opens the trace on the resource map.
 
 ## Cleanup
 
@@ -179,14 +184,14 @@ Monitoring, governance and identity access don't count as use, so an alert on an
 
 After documents are analysed, **Documentation drift** compares the documented architecture with the Azure configuration. Relationships are compared between whole resources in either direction, so a documented link to a Service Bus namespace is confirmed by an Azure link to one of its topics. The view lists:
 
-- documented links between Azure resources that the configuration doesn't show. Azure can't see application-level calls, so treat these as questions to check.
-- Azure data paths and identity access that no document describes, with undocumented dependencies under a fold.
+- documented links between Azure resources that neither the configuration nor observed calls show. Configuration can't show application-level calls, and an app without Application Insights, or one called rarely, leaves no observed calls, so treat these as questions to check. With Application Insights calls collected, a documented call is confirmed by the observed one.
+- Azure data paths, observed calls and identity access that no document describes, with undocumented dependencies under a fold.
 - resources whose name appears in no document, and the share of resources that are mentioned.
 - ARM IDs quoted in the documentation for a captured subscription that the inventory doesn't contain.
 
 ## Compare captures
 
-The collector and the visualiser keep each capture whose topology differs from the previous one in a `history` folder beside the snapshot. Captures that change only the capture time or notices aren't kept again. The newest 100 are kept by default. Change the limit with the collector's `--history` option and the visualiser's `Architecture__HistoryLimit` setting.
+The collector and the visualiser keep each capture whose topology differs from the previous one in a `history` folder beside the snapshot. Captures that change only the capture time, notices or observed calls aren't kept again, and comparisons leave observed calls out, because they come and go with traffic rather than configuration. The newest 100 are kept by default. Change the limit with the collector's `--history` option and the visualiser's `Architecture__HistoryLimit` setting.
 
 Open **Changes** to compare the current capture with the most recent earlier capture whose topology differs, or choose another capture from **Compare with** or the timeline. The comparison lists resources added, removed or changed (location, SKU, kind, tags or captured settings, such as public network access), and Azure relationships added or removed. The **Capture timeline** lists the newest 30 archived captures with what changed in each.
 
@@ -235,6 +240,7 @@ Settings can be overridden with environment variables or standard ASP.NET Core c
 | `Architecture__TagKeys` | See [How the collector reads Azure](#how-the-collector-reads-azure) | Tag keys captured by **Refresh Azure**, `*` or `none` |
 | `Architecture__CostDays` | `0` | Days of actual cost collected by **Refresh Azure**. `0` skips cost collection. |
 | `Architecture__ChangeDays` | `0` | Days of Azure change history kept by **Refresh Azure**, up to 14. `0` skips it. |
+| `Architecture__TelemetryDays` | `0` | Days of Application Insights calls read by **Refresh Azure**, up to 30. `0` skips them. |
 | `Architecture__Transport` | `http` | `cli` makes **Refresh Azure** start Azure CLI for every request |
 | `Architecture__RefreshSeconds` | `3` | Interval in seconds for checking the snapshot and documentation files for changes. Open pages update as soon as a change is read. |
 | `Architecture__AutoAnalyse` | `false` | Analyse changed input without a button click |

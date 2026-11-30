@@ -56,7 +56,8 @@ internal sealed class TopologyIndex
             .Concat(DocumentResources.Values.Select(entry => entry.Resource))
             .Where(resource => !ghosts.ContainsKey(resource.Id))
             .DistinctBy(resource => resource.Id, Ids).ToArray();
-        AzureLinks = state.Snapshot?.Connections.Where(link => link.Source == EvidenceSource.Azure).ToArray() ?? [];
+        // Azure configuration and the calls Application Insights observed: everything Azure itself shows.
+        AzureLinks = state.Snapshot?.Connections.Where(link => link.Source != EvidenceSource.Documentation).ToArray() ?? [];
         DocumentLinks = showDocumentation ? state.Documentation.Links : [];
         byId = Resources.ToDictionary(resource => resource.Id, Ids);
 
@@ -146,8 +147,8 @@ internal sealed class TopologyIndex
 
     public int GovernanceCount => Resources.Count(IsGovernance);
 
-    // How many resources are affected if this one fails or changes: everything that depends on it or receives its
-    // data, directly or through others. It is counted between whole resources on the relationships the folded
+    // How many resources are affected if this one fails or changes: everything that depends on it, sends it data or
+    // receives its data, directly or through others, by the rules in TraceGraph. It is counted between whole resources on the relationships the folded
     // resource map shows by default, without generic ARM references and governance, so a child resource reports
     // the count of its topmost parent.
     // Each count is traced when first asked for, so the sidebar's few lookups stay cheap on a large estate.
@@ -163,9 +164,9 @@ internal sealed class TopologyIndex
     {
         bool Governed(string id) => FindAny(id) is { } resource && IsGovernance(resource);
         return new TraceGraph(AzureLinks.Concat(DocumentLinks).Where(link => link.Kind != ConnectionKind.Reference)
-            .Select(link => (From: RootOf(link.From), To: RootOf(link.To), Flow: link.Kind == ConnectionKind.DataFlow))
+            .Select(link => (From: RootOf(link.From), To: RootOf(link.To), Link: TraceGraph.Classify(link, FindAny)))
             .Where(edge => !Ids.Equals(edge.From, edge.To) && !Governed(edge.From) && !Governed(edge.To))
-            .DistinctBy(edge => (edge.From.ToUpperInvariant(), edge.To.ToUpperInvariant(), edge.Flow)));
+            .DistinctBy(edge => (edge.From.ToUpperInvariant(), edge.To.ToUpperInvariant(), edge.Link)));
     }
 
     public (ZoneResilience Level, string Reason) ResilienceOf(TopologyResource resource) => ResilienceReview.Classify(resource);

@@ -60,6 +60,7 @@ public static partial class SnapshotHistory
     // types, group names, locations and tag names as case-insensitive and can return them in a different case from one
     // capture to the next, so they are compared in lower case, as SnapshotDiff compares them. Otherwise a capture that
     // differs only in case would be archived as a changed topology and offered as the comparison baseline.
+    // Observed calls are left out: they come and go with traffic, not with configuration.
     public static string Fingerprint(AzureSnapshot snapshot)
     {
         static string Lower(string? value) => value?.ToLowerInvariant() ?? "";
@@ -81,7 +82,7 @@ public static partial class SnapshotHistory
                 ParentId = resource.ParentId?.ToLowerInvariant(), resource.Kind, resource.Sku, resource.External,
                 Tags = Tags(resource.Tags), resource.Settings
             }).OrderBy(resource => resource.Id, StringComparer.Ordinal),
-            Connections = snapshot.Connections.Select(link => new
+            Connections = snapshot.Connections.Where(link => link.Source != EvidenceSource.Telemetry).Select(link => new
             {
                 From = Lower(link.From), To = Lower(link.To), link.Kind, link.Channel, link.Source, link.Evidence, link.Document
             }).OrderBy(link => link.From, StringComparer.Ordinal).ThenBy(link => link.To, StringComparer.Ordinal)

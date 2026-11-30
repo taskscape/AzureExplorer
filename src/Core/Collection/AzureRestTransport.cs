@@ -11,7 +11,8 @@ namespace AzureArchitecture.Collector;
 // Answers the collector's requests over HTTPS against Azure Resource Manager instead of starting an Azure CLI
 // process for each one. Azure CLI is still used, once per capture or token lifetime, to list the signed-in
 // accounts, read the configured cloud's endpoints and obtain an access token for each tenant. Requests are
-// only ever sent to the cloud's Resource Manager host, so a continuation link cannot redirect a token elsewhere.
+// only ever sent to the cloud's Resource Manager host, so a continuation link cannot redirect a token elsewhere,
+// except log queries, which go to the cloud's Log Analytics host with a token for that host alone.
 public sealed class AzureRestTransport : IDisposable
 {
     private const string ArmVersion = "2021-04-01";
@@ -24,7 +25,9 @@ public sealed class AzureRestTransport : IDisposable
     private readonly ConcurrentDictionary<string, string> tenants = new(Ids);
     private readonly ConcurrentDictionary<string, Lazy<Task<Dictionary<string, string>>>> versions = new(Ids);
     private readonly Dictionary<string, (string Token, DateTimeOffset Expires)> tokens = new(Ids);
-    private (Uri ResourceManager, string Audience)? cloud;
+    private CloudEndpoints? cloud;
+
+    private sealed record CloudEndpoints(Uri ResourceManager, string Audience, string? LogAnalytics, JsonElement Reported);
 
     public AzureRestTransport(HttpMessageHandler? handler = null, ReadAzureCli? cli = null)
     {
@@ -53,6 +56,8 @@ public sealed class AzureRestTransport : IDisposable
             }
             return accounts;
         }
+        if (arguments is ["cloud", "show"])
+            return (await CloudAsync(cancellationToken)).Reported;
 
         if (arguments is not [.., "--subscription", var subscription] || !Guid.TryParse(subscription, out _))
             throw new InvalidOperationException("Azure requests must be pinned to a subscription.");
@@ -61,6 +66,8 @@ public sealed class AzureRestTransport : IDisposable
         {
             ["rest", "--method", var method, "--url", var url] => await SendAsync(method, url, null, subscription, cancellationToken),
             ["rest", "--method", var method, "--url", var url, "--body", var body] => await SendAsync(method, url, body, subscription, cancellationToken),
+            ["rest", "--method", var method, "--url", var url, "--resource", var resource, "--body", var body] =>
+                await SendAsync(method, url, body, subscription, cancellationToken, resource),
             ["group", "list"] => await ListAsync($"{scope}/resourcegroups?api-version={ArmVersion}", subscription, cancellationToken),
             ["resource", "list"] => await ListAsync($"{scope}/resources?api-version={ArmVersion}", subscription, cancellationToken),
             ["provider", "show", "--namespace", var provider] =>
@@ -141,14 +148,24 @@ public sealed class AzureRestTransport : IDisposable
         return JsonSerializer.SerializeToElement(items);
     }
 
-    private async Task<JsonElement> SendAsync(string method, string url, string? body, string subscription, CancellationToken cancellationToken)
+    // Sends a request to Resource Manager, or with a resource, to the cloud's Log Analytics API. Any other host,
+    // or a resource the cloud doesn't report, is refused before a token is requested.
+    private async Task<JsonElement> SendAsync(string method, string url, string? body, string subscription, CancellationToken cancellationToken,
+        string? resource = null)
     {
-        var (manager, audience) = await CloudAsync(cancellationToken);
+        var endpoints = await CloudAsync(cancellationToken);
+        var (host, audience, service) = (endpoints.ResourceManager, endpoints.Audience, "Azure Resource Manager");
+        if (resource is not null)
+        {
+            if (endpoints.LogAnalytics is not { } logs || !logs.Equals(resource.TrimEnd('/'), StringComparison.OrdinalIgnoreCase))
+                throw new InvalidOperationException("Refused a request for an unknown Azure resource.");
+            (host, audience, service) = (new Uri(logs + "/"), logs, "Log Analytics");
+        }
         var target = Uri.TryCreate(url, UriKind.Absolute, out var absolute) && absolute.Scheme is "https" or "http"
-            ? absolute : new Uri(manager, url);
-        if (target.Scheme != Uri.UriSchemeHttps || !target.Host.Equals(manager.Host, StringComparison.OrdinalIgnoreCase) ||
-            target.Port != manager.Port)
-            throw new InvalidOperationException("Refused a request outside Azure Resource Manager.");
+            ? absolute : new Uri(host, url);
+        if (target.Scheme != Uri.UriSchemeHttps || !target.Host.Equals(host.Host, StringComparison.OrdinalIgnoreCase) ||
+            target.Port != host.Port)
+            throw new InvalidOperationException($"Refused a request outside {service}.");
         var describe = $"{method.ToUpperInvariant()} {target.AbsolutePath}";
 
         var refreshed = false;
@@ -172,7 +189,7 @@ public sealed class AzureRestTransport : IDisposable
                     await Task.Delay(Backoff(attempt), cancellationToken);
                     continue;
                 }
-                throw new InvalidOperationException($"Azure Resource Manager could not be reached for {describe}.", error);
+                throw new InvalidOperationException($"{service} could not be reached for {describe}.", error);
             }
 
             using (response)
@@ -182,7 +199,7 @@ public sealed class AzureRestTransport : IDisposable
                 {
                     // The cached token may have been revoked or expired early. Request a new one once.
                     refreshed = true;
-                    await ForgetTokenAsync(subscription, cancellationToken);
+                    await ForgetTokenAsync(subscription, audience, cancellationToken);
                     attempt--;
                     continue;
                 }
@@ -198,7 +215,7 @@ public sealed class AzureRestTransport : IDisposable
                     }
                 }
                 if (!response.IsSuccessStatusCode)
-                    throw new InvalidOperationException($"Azure Resource Manager returned HTTP {status} for {describe}.");
+                    throw new InvalidOperationException($"{service} returned HTTP {status} for {describe}.");
 
                 var text = await response.Content.ReadAsStringAsync(cancellationToken);
                 if (string.IsNullOrWhiteSpace(text))
@@ -210,7 +227,7 @@ public sealed class AzureRestTransport : IDisposable
                 }
                 catch (JsonException)
                 {
-                    throw new InvalidOperationException($"Azure Resource Manager returned invalid JSON for {describe}.");
+                    throw new InvalidOperationException($"{service} returned invalid JSON for {describe}.");
                 }
             }
         }
@@ -218,7 +235,7 @@ public sealed class AzureRestTransport : IDisposable
 
     private TimeSpan Backoff(int attempt) => TimeSpan.FromMilliseconds(Math.Min(MaxRetryDelay.TotalMilliseconds, 500 * Math.Pow(2, attempt - 1)));
 
-    private async Task<(Uri ResourceManager, string Audience)> CloudAsync(CancellationToken cancellationToken)
+    private async Task<CloudEndpoints> CloudAsync(CancellationToken cancellationToken)
     {
         if (cloud is { } known)
             return known;
@@ -232,8 +249,12 @@ public sealed class AzureRestTransport : IDisposable
             if (!Uri.TryCreate(Text(endpoints, "resourceManager"), UriKind.Absolute, out var manager) || manager.Scheme != Uri.UriSchemeHttps ||
                 Text(endpoints, "activeDirectoryResourceId") is not { Length: > 0 } audience)
                 throw new InvalidOperationException("Azure CLI did not report the cloud's Resource Manager endpoint.");
-            cloud = (manager, audience);
-            return cloud.Value;
+            // Log queries are allowed only to an https origin without a path, so a token can't be sent anywhere else.
+            var logs = Uri.TryCreate(Text(endpoints, "logAnalyticsResourceId"), UriKind.Absolute, out var analytics) &&
+                analytics.Scheme == Uri.UriSchemeHttps && analytics.AbsolutePath == "/" && analytics.Query.Length == 0
+                ? analytics.GetLeftPart(UriPartial.Authority) : null;
+            cloud = new CloudEndpoints(manager, audience, logs, result.Clone());
+            return cloud;
         }
         finally
         {
@@ -241,11 +262,13 @@ public sealed class AzureRestTransport : IDisposable
         }
     }
 
-    private string TokenKey(string subscription) => tenants.TryGetValue(subscription, out var tenant) ? tenant : "subscription:" + subscription;
+    // Tokens are kept per tenant and per audience, so a Log Analytics token is never sent to Resource Manager.
+    private string TokenKey(string subscription, string audience) =>
+        (tenants.TryGetValue(subscription, out var tenant) ? tenant : "subscription:" + subscription) + " " + audience;
 
     private async Task<string> TokenAsync(string subscription, string audience, CancellationToken cancellationToken)
     {
-        var key = TokenKey(subscription);
+        var key = TokenKey(subscription, audience);
         await tokenGate.WaitAsync(cancellationToken);
         try
         {
@@ -264,12 +287,12 @@ public sealed class AzureRestTransport : IDisposable
         }
     }
 
-    private async Task ForgetTokenAsync(string subscription, CancellationToken cancellationToken)
+    private async Task ForgetTokenAsync(string subscription, string audience, CancellationToken cancellationToken)
     {
         await tokenGate.WaitAsync(cancellationToken);
         try
         {
-            tokens.Remove(TokenKey(subscription));
+            tokens.Remove(TokenKey(subscription, audience));
         }
         finally
         {

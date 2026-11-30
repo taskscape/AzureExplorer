@@ -14,14 +14,16 @@
         <div class="change-summary" aria-label="Drift summary">
             <span class="chip added">@drift.Confirmed.Length confirmed by Azure</span>
             <span class="chip removed">@drift.Unconfirmed.Length without Azure evidence</span>
-            <span class="chip changed">@(drift.UndocumentedFlows.Length) undocumented data path(s) and access</span>
+            <span class="chip changed">@(drift.UndocumentedFlows.Length) undocumented data path(s), calls and access</span>
             <span class="chip">@drift.Coverage% of resources mentioned</span>
             @if (drift.OutsideAzure > 0)
             {
                 <span class="change-baseline">@drift.OutsideAzure documented link(s) reach systems outside Azure</span>
             }
         </div>
-        <p class="inspector-hint">Relationships are compared between whole resources in either direction. Azure configuration cannot show application-level calls, so a documented link without Azure evidence is a question to check, not necessarily an error.</p>
+        <p class="inspector-hint">Relationships are compared between whole resources in either direction. @(Index.Snapshot?.Telemetry is null
+            ? "Azure configuration cannot show application-level calls, so a documented link without Azure evidence is a question to check, not necessarily an error. Collect Application Insights calls to confirm them."
+            : "Calls that Application Insights observed confirm application-level links too. A documented link without Azure evidence may be called rarely, by an app without Application Insights or under another name, so it is a question to check, not necessarily an error.")</p>
 
         @if (drift.Unconfirmed.Length > 0)
         {
@@ -42,12 +44,12 @@
         }
         @if (drift.UndocumentedFlows.Length > 0)
         {
-            <h3 class="changes-heading">Azure data paths and access missing from the documentation</h3>
+            <h3 class="changes-heading">Azure data paths, observed calls and access missing from the documentation</h3>
             <table class="inventory-table changes-table" aria-label="Undocumented Azure relationships">
                 <tbody>
                 @foreach (var link in drift.UndocumentedFlows)
                 {
-                    <tr><td><span class="relation-type @Labels.RelationClass(link)">@Labels.Kind(link)</span></td><td>@link.Channel</td><td>@Endpoint(link.From) → @Endpoint(link.To)</td></tr>
+                    <tr><td><span class="relation-type @Labels.RelationClass(link)">@Labels.Kind(link)</span></td><td>@link.Channel@(link.Calls is { } calls ? $" · {Labels.Calls(calls)}" : "")</td><td>@Endpoint(link.From) → @Endpoint(link.To)</td></tr>
                 }
                 </tbody>
             </table>
@@ -79,7 +81,7 @@
         @if (drift.Confirmed.Length > 0)
         {
             <details class="drift-details">
-                <summary>@drift.Confirmed.Length documented relationship(s) confirmed by Azure configuration</summary>
+                <summary>@drift.Confirmed.Length documented relationship(s) confirmed by Azure</summary>
                 <table class="inventory-table changes-table" aria-label="Confirmed relationships">
                     <tbody>
                     @foreach (var entry in drift.Confirmed)

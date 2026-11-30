@@ -24,7 +24,8 @@ internal sealed record MapNode(string Key, string Name, string Subtitle, string 
 
 internal sealed record MapEdge(string From, string To, Connection[] Links, bool Removed = false)
 {
-    public string Style => Removed ? "removed" : Links[0].Source == EvidenceSource.Documentation ? "documented" : Links[0].Kind switch
+    public string Style => Removed ? "removed" : Links[0].Source == EvidenceSource.Documentation ? "documented"
+        : Links[0].Source == EvidenceSource.Telemetry ? "observed" : Links[0].Kind switch
     {
         ConnectionKind.DataFlow => "flow",
         ConnectionKind.Dependency => "dependency",
@@ -41,7 +42,8 @@ internal sealed record MapEdge(string From, string To, Connection[] Links, bool 
         "properties.lenses[].parts[].metadata.inputs[].value.chart.openBladeOnClick.destinationBlade.parameters.id" =>
             "Dashboard drill-down reference",
         _ => link.Channel
-    } : link.Channel).Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
+    } : link.Calls is { } calls ? $"{link.Channel} · {calls.Calls.ToString("N0", CultureInfo.CurrentCulture)}" : link.Channel)
+        .Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
 }
 
 internal sealed record MapCard(MapNode Node, int Left, int Top, int Height);

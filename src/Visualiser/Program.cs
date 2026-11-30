@@ -34,7 +34,8 @@ internal static class VisualiserApplication
                 Tags = TagFilter.Parse(builder.Configuration["Architecture:TagKeys"]),
                 Costs = costDays > 0,
                 CostDays = Math.Max(1, costDays),
-                ChangeDays = Math.Clamp(builder.Configuration.GetValue("Architecture:ChangeDays", 0), 0, AzureCollector.MaximumChangeDays)
+                ChangeDays = Math.Clamp(builder.Configuration.GetValue("Architecture:ChangeDays", 0), 0, AzureCollector.MaximumChangeDays),
+                TelemetryDays = Math.Clamp(builder.Configuration.GetValue("Architecture:TelemetryDays", 0), 0, ObservedCalls.MaximumDays)
             };
             var cli = string.Equals(builder.Configuration["Architecture:Transport"], "cli", StringComparison.OrdinalIgnoreCase);
             return token => new AzureCollector(cli ? new AzureCli().ReadAsync : services.GetRequiredService<AzureRestTransport>().ReadAsync,

@@ -31,12 +31,21 @@ internal sealed class ArmHttpReplay(AzureCliReplay replay) : HttpMessageHandler
             ["cloud", "show"] => Task.FromResult(JsonSerializer.SerializeToElement(new
             {
                 name = "AzureCloud",
-                endpoints = new { resourceManager = Manager, activeDirectoryResourceId = "https://management.core.windows.net/" }
+                endpoints = new
+                {
+                    resourceManager = Manager, activeDirectoryResourceId = "https://management.core.windows.net/",
+                    logAnalyticsResourceId = AzureCliReplay.LogAnalytics
+                }
             })),
             ["account", "get-access-token", "--resource", "https://management.core.windows.net/", "--tenant", Tenant] =>
                 Task.FromResult(JsonSerializer.SerializeToElement(new
                 {
                     accessToken = "arm-fixture-token", expires_on = DateTimeOffset.UtcNow.AddHours(1).ToUnixTimeSeconds()
+                })),
+            ["account", "get-access-token", "--resource", AzureCliReplay.LogAnalytics, "--tenant", Tenant] =>
+                Task.FromResult(JsonSerializer.SerializeToElement(new
+                {
+                    accessToken = "logs-fixture-token", expires_on = DateTimeOffset.UtcNow.AddHours(1).ToUnixTimeSeconds()
                 })),
             _ => throw new InvalidDataException($"No replay for Azure CLI arguments: {string.Join(' ', arguments)}")
         };
@@ -58,6 +67,25 @@ internal sealed class ArmHttpReplay(AzureCliReplay replay) : HttpMessageHandler
     {
         var uri = request.RequestUri!;
         Requests.Enqueue($"{request.Method} {uri.PathAndQuery}");
+        // Log queries go to Log Analytics with a token for Log Analytics alone.
+        if (uri.GetLeftPart(UriPartial.Authority) == AzureCliReplay.LogAnalytics)
+        {
+            if (request.Headers.Authorization is not { Scheme: "Bearer", Parameter: "logs-fixture-token" } || request.Method != HttpMethod.Post)
+                throw new InvalidOperationException("Unexpected Log Analytics request.");
+            var logQuery = await request.Content!.ReadAsStringAsync(cancellationToken);
+            var subscriptionId = uri.AbsolutePath.Split('/', StringSplitOptions.RemoveEmptyEntries)[2];
+            try
+            {
+                var answer = await replay.ReadAsync(cancellationToken,
+                    "rest", "--method", "post", "--url", uri.AbsoluteUri, "--resource", AzureCliReplay.LogAnalytics, "--body", logQuery,
+                    "--subscription", subscriptionId);
+                return new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent(answer.GetRawText(), Encoding.UTF8, "application/json") };
+            }
+            catch (InvalidOperationException)
+            {
+                return new HttpResponseMessage(HttpStatusCode.Forbidden) { Content = new StringContent("""{"error":{"code":"InsufficientAccessError"}}""") };
+            }
+        }
         if (uri.GetLeftPart(UriPartial.Authority) + "/" != Manager ||
             request.Headers.Authorization is not { Scheme: "Bearer", Parameter: "arm-fixture-token" })
             throw new InvalidOperationException("Unexpected Azure Resource Manager request.");

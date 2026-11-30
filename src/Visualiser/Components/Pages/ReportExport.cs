@@ -106,7 +106,8 @@ internal static class ReportExport
             .Append(Chip($"{levels.GetValueOrDefault(ZoneResilience.SingleZone)} in a single zone", "amber"))
             .Append(Chip($"{levels.GetValueOrDefault(ZoneResilience.NotZoneRedundant)} not zone-redundant", "red"))
             .Append(Chip($"{levels.GetValueOrDefault(ZoneResilience.Unknown)} not determined", "grey"))
-            .Append("</div><p class=\"note\">Dependents counts the resources affected if one fails: those that depend on it or receive its data, directly or through others.</p>");
+            .Append(Chip($"{levels.GetValueOrDefault(ZoneResilience.NotApplicable)} not applicable", "grey"))
+            .Append("</div><p class=\"note\">Dependents counts the resources affected if one fails: those that depend on it, send it data or receive its data, directly or through others.</p>");
         html.Append("<h3>Depended on without zone redundancy</h3>");
         Table(html, index.AtRisk.Length == 0 ? "No resource that others depend on was found in a single zone or without zone redundancy." : null,
             ["Resource", "Zone resilience", "Dependents", "Group"], index.AtRisk.Select(resource => new[]
@@ -233,9 +234,11 @@ internal static class ReportExport
             Section("drift", "Documentation drift");
             html.Append("<div class=\"chips\">").Append(Chip($"{drift.Confirmed.Length} confirmed by Azure", "green"))
                 .Append(Chip($"{drift.Unconfirmed.Length} without Azure evidence", "red"))
-                .Append(Chip($"{drift.UndocumentedFlows.Length} undocumented data path(s) and access", "amber"))
+                .Append(Chip($"{drift.UndocumentedFlows.Length} undocumented data path(s), calls and access", "amber"))
                 .Append(Chip($"{drift.Coverage}% of resources mentioned", "grey")).Append("</div>")
-                .Append("<p class=\"note\">Azure configuration cannot show application-level calls, so a documented link without Azure evidence is a question to check, not necessarily an error.</p>");
+                .Append(index.Snapshot?.Telemetry is null
+                    ? "<p class=\"note\">Azure configuration cannot show application-level calls, so a documented link without Azure evidence is a question to check, not necessarily an error.</p>"
+                    : "<p class=\"note\">Calls that Application Insights observed confirm application-level links too. A documented link without Azure evidence may be called rarely, by an app without Application Insights or under another name, so it is a question to check, not necessarily an error.</p>");
             if (drift.Unconfirmed.Length > 0)
             {
                 html.Append("<h3>Documented without Azure evidence</h3>");
@@ -247,9 +250,12 @@ internal static class ReportExport
             }
             if (drift.UndocumentedFlows.Length > 0)
             {
-                html.Append("<h3>Azure data paths and access missing from the documentation</h3>");
+                html.Append("<h3>Azure data paths, observed calls and access missing from the documentation</h3>");
                 Table(html, null, ["Relationship", "Between"], drift.UndocumentedFlows.Select(link => new[]
-                    { Titled(Labels.Kind(link), link.Channel), E($"{index.Name(link.From)} → {index.Name(link.To)}") }));
+                {
+                    Titled(Labels.Kind(link), link.Calls is { } calls ? $"{link.Channel} · {Labels.Calls(calls)}" : link.Channel),
+                    E($"{index.Name(link.From)} → {index.Name(link.To)}")
+                }));
             }
             if (drift.Unmentioned.Length > 0)
             {

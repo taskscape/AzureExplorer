@@ -21,7 +21,7 @@ internal sealed class SimulationHost(WebApplication app, TemporaryDirectory dire
         WebApplication? app = null;
         try
         {
-            var azure = new AzureCliReplay { Options = new() { Costs = true, ChangeDays = 7 } };
+            var azure = new AzureCliReplay { Options = new() { Costs = true, ChangeDays = 7, TelemetryDays = 7 } };
             var snapshotPath = Path.Combine(directory.Path, "snapshot.json");
             var docsPath = Path.Combine(directory.Path, "documentation");
             CopyDocumentation(docsPath);

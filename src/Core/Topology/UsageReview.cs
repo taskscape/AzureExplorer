@@ -70,10 +70,10 @@ public static class UsageReview
         }
 
         // Every resource that a link connects to a candidate or one of its child resources, except governance,
-        // monitoring and identity access, which describe a resource without using it.
+        // monitoring and identity access, which describe a resource without using it. Observed calls count as use.
         var users = new Dictionary<string, List<string>>(Ids);
         var managed = new HashSet<string>(Ids);
-        foreach (var link in connections.Where(link => link.Source == EvidenceSource.Azure && link.Kind != ConnectionKind.Access))
+        foreach (var link in connections.Where(link => link.Source != EvidenceSource.Documentation && link.Kind != ConnectionKind.Access))
         {
             if (link.Evidence.Equals("managedBy", StringComparison.OrdinalIgnoreCase))
                 managed.Add(RootOf(link.From));

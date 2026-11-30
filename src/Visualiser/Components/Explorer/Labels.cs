@@ -5,7 +5,8 @@ namespace AzureArchitecture.Visualiser.Components.Explorer;
 // Wording shared by the chart, inspector and report views.
 internal static class Labels
 {
-    public static string Kind(Connection link, bool removed = false) => removed ? "Removed link" : link.Kind switch
+    public static string Kind(Connection link, bool removed = false) => removed ? "Removed link"
+        : link.Source == EvidenceSource.Telemetry ? "Observed calls" : link.Kind switch
     {
         ConnectionKind.DataFlow => link.Source == EvidenceSource.Documentation ? "Documented flow" : "Configured data path",
         ConnectionKind.Dependency => link.Source == EvidenceSource.Documentation ? "Documented dependency" : "Azure dependency",
@@ -13,12 +14,34 @@ internal static class Labels
         _ => "ARM reference"
     };
 
-    public static string RelationClass(Connection link) => link.Source == EvidenceSource.Documentation ? "documented" : link.Kind switch
+    public static string RelationClass(Connection link) => link.Source switch
     {
-        ConnectionKind.DataFlow => "flow",
-        ConnectionKind.Dependency => "dependency",
-        ConnectionKind.Access => "access",
-        _ => "azure"
+        EvidenceSource.Documentation => "documented",
+        EvidenceSource.Telemetry => "observed",
+        _ => link.Kind switch
+        {
+            ConnectionKind.DataFlow => "flow",
+            ConnectionKind.Dependency => "dependency",
+            ConnectionKind.Access => "access",
+            _ => "azure"
+        }
+    };
+
+    // "48,210 calls, 12 failed" in the viewer's number format.
+    public static string Calls(CallStats stats)
+    {
+        var culture = System.Globalization.CultureInfo.CurrentCulture;
+        var calls = $"{stats.Calls.ToString("N0", culture)} {(stats.Calls == 1 ? "call" : "calls")}";
+        return stats.Failed == 0 ? calls : $"{calls}, {stats.Failed.ToString("N0", culture)} failed";
+    }
+
+    // Where a relationship's evidence comes from, as the inspector and report caption it.
+    public static string EvidenceOrigin(Connection link, TelemetryWindow? window) => link.Source switch
+    {
+        Topology.EvidenceSource.Documentation => link.Document ?? "Documentation",
+        Topology.EvidenceSource.Telemetry => window is null ? "Application Insights"
+            : $"Application Insights, {Math.Max(1, (int)Math.Round((window.To - window.From).TotalDays))} days to {window.To.ToUniversalTime():dd MMM HH:mm} UTC",
+        _ => link.Kind == ConnectionKind.Access ? "Azure role assignment" : "Azure configuration"
     };
 
     public static string Exposure(Topology.Exposure exposure) => exposure switch
@@ -53,6 +76,7 @@ internal static class Labels
         ZoneResilience.ZoneRedundant => "Zone-redundant",
         ZoneResilience.SingleZone => "Single zone",
         ZoneResilience.NotZoneRedundant => "Not zone-redundant",
+        ZoneResilience.NotApplicable => "Not applicable",
         _ => "Not determined"
     };
 

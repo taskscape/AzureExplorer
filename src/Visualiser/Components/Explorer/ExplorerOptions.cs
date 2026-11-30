@@ -2,8 +2,8 @@ namespace AzureArchitecture.Visualiser.Components.Explorer;
 
 internal enum ExplorerView { Overview, ResourceMap, Inventory, Changes, Drift, Security, Resilience, Cleanup }
 
-// Impact reaches everything that depends on a node or receives data from it. Dependencies reaches everything the
-// node depends on or receives data from. Neighbourhood follows relationships in either direction.
+// Impact reaches everything that depends on a node, sends it data or receives its data. Dependencies reaches everything
+// the node relies on. Neighbourhood follows relationships in either direction. TraceGraph holds the rules.
 internal enum TraceMode { Off, Impact, Dependencies, Neighbourhood }
 
 internal enum InventorySort { Name, Type, Group, Location, Source, Exposure, Cost, Dependents }

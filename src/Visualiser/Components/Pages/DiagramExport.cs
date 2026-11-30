@@ -10,7 +10,8 @@ internal static class DiagramExport
 {
     private static readonly Dictionary<string, string> Colors = new()
     {
-        ["dependency"] = "#b7791f", ["flow"] = "#148f6b", ["reference"] = "#71839b", ["documented"] = "#7b52c7", ["access"] = "#2f6fbf", ["removed"] = "#b8403f"
+        ["dependency"] = "#b7791f", ["flow"] = "#148f6b", ["reference"] = "#71839b", ["documented"] = "#7b52c7", ["access"] = "#2f6fbf",
+        ["observed"] = "#0f7c8c", ["removed"] = "#b8403f"
     };
 
     public static string Mermaid(MapLayout layout)
@@ -22,7 +23,7 @@ internal static class DiagramExport
                 $"    {ids[card.Node.Key]}[\"{MermaidText(card.Node.Name)}<br/><small>{MermaidText(card.Node.Subtitle)}</small>\"]\n");
         foreach (var arrow in layout.Arrows)
         {
-            var connector = arrow.Edge.Style switch { "flow" => "==>", "dependency" => "-->", _ => "-.->" };
+            var connector = arrow.Edge.Style switch { "flow" => "==>", "dependency" or "observed" => "-->", _ => "-.->" };
             text.Append(CultureInfo.InvariantCulture,
                 $"    {ids[arrow.Edge.From]} {connector}|\"{MermaidText(string.Join(" / ", arrow.Labels))}\"| {ids[arrow.Edge.To]}\n");
         }

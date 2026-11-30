@@ -16,6 +16,7 @@ internal sealed class AzureCliReplay
     private readonly JsonElement collections = Read("rest.json");
     private readonly JsonElement costs = Read("cost-query.json");
     private readonly JsonElement graph = Read("resource-graph.json");
+    private readonly JsonElement logs = Read("log-analytics.json");
     private readonly Dictionary<string, JsonElement> details = Read("resource-show.json").EnumerateArray()
         .ToDictionary(resource => resource.GetProperty("id").GetString()!, StringComparer.OrdinalIgnoreCase);
 
@@ -24,6 +25,8 @@ internal sealed class AzureCliReplay
     public bool ResourceGraphAvailable { get; init; } = true;
     public bool CostsAvailable { get; init; } = true;
     public bool RecommendationsAvailable { get; init; } = true;
+    public bool TelemetryAvailable { get; init; } = true;
+    public const string LogAnalytics = "https://api.loganalytics.io";
     // Change history timestamps are relative to this moment.
     public DateTimeOffset Now { get; init; } = DateTimeOffset.UtcNow;
     public int ResourceGraphPageSize { get; init; } = 8;
@@ -42,6 +45,16 @@ internal sealed class AzureCliReplay
         Requests.Enqueue(string.Join(' ', arguments));
         if (arguments is ["account", "list"])
             return Task.FromResult(accounts);
+        if (arguments is ["cloud", "show"])
+            return Task.FromResult(JsonSerializer.SerializeToElement(new
+            {
+                name = "AzureCloud",
+                endpoints = new
+                {
+                    resourceManager = "https://management.azure.com/", activeDirectoryResourceId = "https://management.core.windows.net/",
+                    logAnalyticsResourceId = LogAnalytics
+                }
+            }));
 
         var known = accounts.EnumerateArray().Select(account => account.GetProperty("id").GetString()).ToArray();
         if (arguments is not [.., "--subscription", var subscription] || !known.Contains(subscription))
@@ -57,6 +70,7 @@ internal sealed class AzureCliReplay
             ["rest", "--method", "post", "--url", var url, "--body", var body] when url.Split('?')[0].EndsWith(CostQuery.Split('?')[0], StringComparison.Ordinal) =>
                 Cost(url, body, subscription),
             ["rest", "--method", "get", "--url", var url] => collections.GetProperty(Uri.UnescapeDataString(url)),
+            ["rest", "--method", "post", "--url", var url, "--resource", LogAnalytics, "--body", var body] => LogQuery(url, body),
             _ => throw new InvalidDataException($"No replay for Azure CLI arguments: {string.Join(' ', arguments)}")
         };
         if (response.ValueKind == JsonValueKind.Null ||
@@ -133,6 +147,19 @@ internal sealed class AzureCliReplay
             throw new InvalidOperationException("Simulated Resource Graph refusal for " + table + ".");
         return graph.GetProperty(table).EnumerateArray()
             .Where(row => subscriptions.Contains(row.GetProperty("resourceId").GetString()!.Split('/')[2])).ToArray();
+    }
+
+    // A resource-scoped Log Analytics query against a workspace: the summarised Application Insights calls.
+    private JsonElement LogQuery(string url, string body)
+    {
+        if (!TelemetryAvailable)
+            throw new InvalidOperationException("Simulated Log Analytics refusal.");
+        const string prefix = LogAnalytics + "/v1", suffix = "/query";
+        using var request = JsonDocument.Parse(body);
+        if (!url.StartsWith(prefix + "/subscriptions/", StringComparison.Ordinal) || !url.EndsWith(suffix, StringComparison.Ordinal) ||
+            request.RootElement.GetProperty("query").GetString() != ObservedCalls.Query(Options.TelemetryDays))
+            throw new InvalidDataException("Unexpected Log Analytics query.");
+        return logs.GetProperty(Uri.UnescapeDataString(url[prefix.Length..^suffix.Length]));
     }
 
     private JsonElement Cost(string url, string body, string subscription)
