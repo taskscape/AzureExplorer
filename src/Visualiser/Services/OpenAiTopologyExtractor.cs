@@ -146,8 +146,9 @@ internal sealed class OpenAiTopologyExtractor(HttpClient client, IConfiguration 
                 offset--;
         }
 
-        results.Add(new DocumentTopology([], [], [], QuotedMissingResources(document, knownResources, subscriptionIds)));
-        return DocumentTopology.Merge(results);
+        // Only the whole-document scan reports missing IDs. An ID the model returns from one excerpt can be cut off at the
+        // excerpt's end, and every complete quoted ID is found by the scan anyway.
+        return DocumentTopology.Merge(results) with { Missing = QuotedMissingResources(document, knownResources, subscriptionIds) };
     }
 
     // ARM IDs quoted for a captured subscription are found in the text itself rather than left to the model, which is told
@@ -175,8 +176,8 @@ internal sealed class OpenAiTopologyExtractor(HttpClient client, IConfiguration 
     }
 
     private static readonly Regex QuotedArmId = new(
-        @"/subscriptions/[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}(?:/[^\s/""'`<>()\[\]{}|,;]+)+",
-        RegexOptions.CultureInvariant);
+        @"/subscriptions/[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}(?:/[^\s/""'`<>()\[\]{}|,;*]+)+",
+        RegexOptions.CultureInvariant | RegexOptions.IgnoreCase);
 
     private static TopologyResource[] SelectCandidates(TopologyResource[] resources, string excerpt) =>
         resources.OrderByDescending(resource => MatchScore(resource, excerpt)).Take(180).ToArray();
