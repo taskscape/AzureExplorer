@@ -169,6 +169,25 @@ public sealed class CollectorTests
     }
 
     [Fact]
+    public async Task Names_each_parent_of_an_unavailable_child_collection_with_its_own_parents()
+    {
+        // Every blob service is called "default", so a notice naming only the blob service would merge the storage accounts.
+        var replay = new AzureCliReplay();
+        var collector = new AzureCollector(async (token, arguments) =>
+            arguments is ["rest", "--method", "get", "--url", var url, ..] && url.Contains("/blobServices/default/containers?", StringComparison.Ordinal)
+                ? throw new InvalidOperationException("Simulated failure.")
+                : await replay.ReadAsync(token, arguments), 6);
+
+        var snapshot = await collector.CollectAsync(CancellationToken.None);
+
+        var blobServices = snapshot.Resources.Where(resource => resource.Type == "Microsoft.Storage/storageAccounts/blobServices").ToArray();
+        Assert.NotEmpty(blobServices);
+        var expected = blobServices.Select(service => $"Azure collection containers unavailable for " +
+            $"{service.Id.Split('/')[^3]}/default (Microsoft.Storage/storageAccounts/blobServices).").Order(StringComparer.Ordinal);
+        Assert.Equal(expected, snapshot.Notices.Where(notice => notice.StartsWith("Azure collection containers ", StringComparison.Ordinal)));
+    }
+
+    [Fact]
     public async Task Reads_the_inventory_through_paged_resource_graph_queries_and_reads_only_rows_without_properties()
     {
         var replay = new AzureCliReplay();

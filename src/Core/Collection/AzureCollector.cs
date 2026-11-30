@@ -146,7 +146,7 @@ public sealed class AzureCollector(ReadAzureCli read, int parallelism, Collector
                     }
                 }
                 details[resource.Id] = item;
-                notices.Add($"Azure details unavailable for {resource.Name} ({resource.Type}).");
+                notices.Add($"Azure details unavailable for {QualifiedName(resource)} ({resource.Type}).");
             }
         });
 
@@ -227,7 +227,7 @@ public sealed class AzureCollector(ReadAzureCli read, int parallelism, Collector
                     }
                     catch (Exception error) when (error is InvalidOperationException or JsonException)
                     {
-                        notices.Add($"Azure collection {collection} unavailable for {parent.Name} ({parent.Type}).");
+                        notices.Add($"Azure collection {collection} unavailable for {QualifiedName(parent)} ({parent.Type}).");
                     }
                 }
             });
@@ -578,6 +578,18 @@ public sealed class AzureCollector(ReadAzureCli read, int parallelism, Collector
             if (!type.Contains('/'))
                 return false;
         }
+    }
+
+    // Names a child resource with its parents, such as stcontoso/default for a blob service. Many children share a name
+    // like "default", and notices are de-duplicated, so the bare name would merge notices about different parents.
+    private static string QualifiedName(TopologyResource resource)
+    {
+        var start = resource.Id.LastIndexOf("/providers/", StringComparison.OrdinalIgnoreCase);
+        if (start < 0)
+            return resource.Name;
+        // After the namespace the ID alternates type and name segments.
+        var segments = resource.Id[(start + "/providers/".Length)..].Split('/');
+        return string.Join('/', segments.Where((_, index) => index >= 2 && index % 2 == 0));
     }
 
     private async Task ReadChildrenAsync(TopologyResource parent, string collection, string version,
