@@ -32,7 +32,7 @@ public sealed class SnapshotHistoryTests
         Assert.Equal(snapshot.Resources, upgraded.Resources);
         Assert.Equal(snapshot.Connections, upgraded.Connections);
 
-        legacy["version"] = 4;
+        legacy["version"] = AzureSnapshot.CurrentVersion + 1;
         await File.WriteAllTextAsync(path, legacy.ToJsonString());
         await Assert.ThrowsAsync<InvalidDataException>(() => SnapshotFile.ReadAsync(path, CancellationToken.None));
     }

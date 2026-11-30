@@ -4,7 +4,7 @@ using AzureArchitecture.Topology;
 
 const string Usage = "Usage: Collector [--output <snapshot.json>] [--watch <seconds>] [--parallelism <1–16>]\n" +
     "                 [--subscription <id or name>]... [--management-group <id>] [--tag-keys <key,key|*|none>]\n" +
-    "                 [--history <0–10000>] [--cost-days <0–365>] [--transport <http|cli>]";
+    "                 [--history <0–10000>] [--cost-days <0–365>] [--change-days <0–14>] [--transport <http|cli>]";
 
 if (args.Contains("--help") || args.Contains("-h"))
 {
@@ -20,6 +20,7 @@ var subscriptions = new List<string>();
 var tags = TagFilter.Default;
 string? managementGroup = null;
 var costDays = 0;
+var changeDays = 0;
 var transport = "http";
 for (var index = 0; index < args.Length; index += 2)
 {
@@ -36,6 +37,7 @@ for (var index = 0; index < args.Length; index += 2)
             case "--tag-keys" when !string.IsNullOrWhiteSpace(value): tags = TagFilter.Parse(value); continue;
             case "--management-group" when !string.IsNullOrWhiteSpace(value): managementGroup = value.Trim(); continue;
             case "--cost-days" when int.TryParse(value, out costDays) && costDays is >= 0 and <= 365: continue;
+            case "--change-days" when int.TryParse(value, out changeDays) && changeDays is >= 0 and <= AzureCollector.MaximumChangeDays: continue;
             case "--transport" when value is "http" or "cli": transport = value; continue;
         }
     }
@@ -58,7 +60,8 @@ try
     ReadAzureCli read = rest is not null ? rest.ReadAsync : new AzureCli().ReadAsync;
     var collector = new AzureCollector(read, parallelism, new CollectorOptions
     {
-        Subscriptions = subscriptions, ManagementGroup = managementGroup, Tags = tags, Costs = costDays > 0, CostDays = Math.Max(1, costDays)
+        Subscriptions = subscriptions, ManagementGroup = managementGroup, Tags = tags, Costs = costDays > 0, CostDays = Math.Max(1, costDays),
+        ChangeDays = changeDays
     });
     do
     {

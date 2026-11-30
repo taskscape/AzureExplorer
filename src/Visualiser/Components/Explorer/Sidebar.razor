@@ -6,6 +6,8 @@
     <button class="nav-item @(Model.View == ExplorerView.Inventory ? "active" : "")" @onclick="() => Navigator.Go(ExplorerView.Inventory)"><Icon Name="list" /> All resources <span class="nav-count">@Index.Resources.Length</span></button>
     <button class="nav-item @(Model.View == ExplorerView.Changes ? "active" : "")" @onclick="ShowChanges"><Icon Name="history" /> Changes <span class="nav-count">@Index.State.History.Length</span></button>
     <button class="nav-item @(Model.View == ExplorerView.Security ? "active" : "")" @onclick="() => Navigator.Go(ExplorerView.Security)"><Icon Name="shield" /> Security <span class="nav-count" title="High and medium findings">@Serious</span></button>
+    <button class="nav-item @(Model.View == ExplorerView.Resilience ? "active" : "")" @onclick="() => Navigator.Go(ExplorerView.Resilience)"><Icon Name="zones" /> Resilience <span class="nav-count" title="Depended on without zone redundancy">@Index.AtRisk.Length</span></button>
+    <button class="nav-item @(Model.View == ExplorerView.Cleanup ? "active" : "")" @onclick="() => Navigator.Go(ExplorerView.Cleanup)"><Icon Name="trash" /> Cleanup <span class="nav-count" title="Unused resources and empty resource groups">@(Index.Unused.Length + Index.EmptyGroups.Length)</span></button>
     @if (Index.State.Documents.Length > 0)
     {
         <button class="nav-item @(Model.View == ExplorerView.Drift ? "active" : "")" @onclick="() => Navigator.Go(ExplorerView.Drift)"><Icon Name="file" /> Documentation drift @if (Index.State.Analysed) { <span class="nav-count" title="Documented links without Azure evidence">@Index.Drift.Unconfirmed.Length</span> }</button>
@@ -50,7 +52,8 @@
     [Parameter] public string? DefaultCompare { get; set; }
 
     private TopologyIndex Index => Model.Index;
-    private int Serious => Index.Security.Findings.Count(finding => finding.Severity != FindingSeverity.Low);
+    private int Serious => Index.Security.Findings.Count(finding => finding.Severity != FindingSeverity.Low) +
+        Index.Recommendations.Count(item => item.Category == "Security" && item.Severity != FindingSeverity.Low);
 
     private void ShowChanges() => Navigator.Go(ExplorerView.Changes,
         extra: new Dictionary<string, object?> { ["compare"] = Model.Options.Compare ?? DefaultCompare });

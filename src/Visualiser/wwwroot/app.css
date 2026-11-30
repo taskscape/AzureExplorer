@@ -483,11 +483,15 @@ a.detail-action { text-decoration: none; }
 .setting-facts dt { color: var(--muted); }
 .setting-facts dd { margin: 0; }
 .finding { font-size: 11px !important; }
-.exposure, .severity { display: inline-block; padding: 0 6px; border: 1px solid currentColor; border-radius: 8px; font-size: 10px; font-weight: 700; line-height: 16px; white-space: nowrap; }
+.exposure, .severity, .resilience { display: inline-block; padding: 0 6px; border: 1px solid currentColor; border-radius: 8px; font-size: 10px; font-weight: 700; line-height: 16px; white-space: nowrap; }
 .exposure.public, .severity.high { color: var(--removed); }
 .exposure.restricted, .severity.medium { color: var(--changed); }
 .exposure.private { color: var(--added); }
 .exposure.unknown, .severity.low { color: var(--muted); }
+.resilience.notzoneredundant { color: var(--removed); }
+.resilience.singlezone { color: var(--changed); }
+.resilience.zoneredundant { color: var(--added); }
+.resilience.unknown { color: var(--muted); }
 .trace-picker { margin-bottom: 8px; }
 .trace-controls { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin-bottom: 8px; font-size: 11px; }
 .trace-list { list-style: none; padding: 0; margin: 6px 0 0; max-height: 260px; overflow: auto; }
@@ -506,3 +510,10 @@ a.detail-action { text-decoration: none; }
 .drift-details { margin-top: 14px; font-size: 12px; }
 .drift-details summary { cursor: pointer; font-weight: 650; margin-bottom: 6px; }
 .empty-map.compact { min-height: 200px; }
+
+/* A text-styled button inside a hint, such as showing every card of a limited chart. */
+.link-button { padding: 0; border: 0; background: none; color: var(--mint); font: inherit; font-weight: 650; text-decoration: underline; cursor: pointer; }
+
+/* The signed-in user when Microsoft Entra ID sign-in is turned on. */
+.header-user { max-width: 220px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--muted); font-size: 12px; }
+.header-signout { padding: 4px 10px; border: 1px solid var(--line); border-radius: 14px; background: none; color: inherit; font: inherit; font-size: 12px; cursor: pointer; }

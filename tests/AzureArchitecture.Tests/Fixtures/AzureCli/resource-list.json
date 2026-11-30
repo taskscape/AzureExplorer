@@ -150,5 +150,26 @@
     "name": "shared-transit-vnet",
     "type": "Microsoft.Network/virtualNetworks",
     "location": "westeurope"
+  },
+  {
+    "id": "/subscriptions/11111111-1111-4111-8111-111111111111/resourceGroups/rg-northstar-commerce/providers/Microsoft.Web/serverfarms/asp-northstar-legacy",
+    "name": "asp-northstar-legacy",
+    "type": "Microsoft.Web/serverfarms",
+    "location": "westeurope",
+    "kind": "linux",
+    "sku": {
+      "name": "P1v2",
+      "tier": "PremiumV2"
+    }
+  },
+  {
+    "id": "/subscriptions/11111111-1111-4111-8111-111111111111/resourceGroups/rg-northstar-commerce/providers/Microsoft.Compute/disks/disk-legacy-batch-os",
+    "name": "disk-legacy-batch-os",
+    "type": "Microsoft.Compute/disks",
+    "location": "westeurope",
+    "sku": {
+      "name": "Premium_LRS",
+      "tier": "Premium"
+    }
   }
 ]

@@ -1,0 +1,171 @@
+{
+  "defender": [
+    {
+      "id": "/subscriptions/11111111-1111-4111-8111-111111111111/resourceGroups/rg-northstar-data/providers/Microsoft.Sql/servers/sql-northstar-fulfillment/providers/Microsoft.Security/assessments/1195afff-c881-495e-9bc5-1486211ae03f",
+      "resourceId": "/subscriptions/11111111-1111-4111-8111-111111111111/resourcegroups/rg-northstar-data/providers/microsoft.sql/servers/sql-northstar-fulfillment",
+      "title": "SQL servers should have vulnerability assessment configured",
+      "severity": "High"
+    },
+    {
+      "id": "/subscriptions/11111111-1111-4111-8111-111111111111/resourceGroups/rg-northstar-messaging/providers/Microsoft.EventHub/namespaces/eh-northstar-telemetry/providers/Microsoft.Security/assessments/2e6e5f7b-3b8f-4b2e-9f1f-6c2f8b0f9a11",
+      "resourceId": "/subscriptions/11111111-1111-4111-8111-111111111111/resourcegroups/rg-northstar-messaging/providers/microsoft.eventhub/namespaces/eh-northstar-telemetry",
+      "title": "Event Hub namespaces should use private link",
+      "severity": "Medium"
+    },
+    {
+      "id": "/subscriptions/11111111-1111-4111-8111-111111111111/resourceGroups/rg-northstar-commerce/providers/Microsoft.Web/sites/order-routing-api/providers/Microsoft.Security/assessments/3a1d0b4c-6f2e-4c1a-8e5b-7d9f0a2b4c22",
+      "resourceId": "/subscriptions/11111111-1111-4111-8111-111111111111/resourcegroups/rg-northstar-commerce/providers/microsoft.web/sites/order-routing-api",
+      "title": "App Service apps should have resource logs enabled",
+      "severity": "Low"
+    },
+    {
+      "id": "/subscriptions/22222222-2222-4222-8222-222222222222/resourceGroups/rg-northstar-shared-connectivity/providers/Microsoft.Network/virtualNetworks/shared-transit-vnet/providers/Microsoft.Security/assessments/4b2e1c5d-7a3f-4d2b-9f6c-8e0a1b3c5d33",
+      "resourceId": "/subscriptions/22222222-2222-4222-8222-222222222222/resourcegroups/rg-northstar-shared-connectivity/providers/microsoft.network/virtualnetworks/shared-transit-vnet",
+      "title": "Subnets should be associated with a network security group",
+      "severity": "High"
+    }
+  ],
+  "advisor": [
+    {
+      "id": "/subscriptions/11111111-1111-4111-8111-111111111111/resourceGroups/rg-northstar-commerce/providers/Microsoft.Web/serverfarms/asp-northstar-commerce/providers/Microsoft.Advisor/recommendations/aaaaaaaa-1000-4000-8000-000000000001",
+      "resourceId": "/subscriptions/11111111-1111-4111-8111-111111111111/resourcegroups/rg-northstar-commerce/providers/microsoft.web/serverfarms/asp-northstar-commerce",
+      "category": "HighAvailability",
+      "impact": "High",
+      "problem": "App Service plan doesn't use availability zones",
+      "solution": "Turn on zone redundancy for the App Service plan",
+      "annualSavings": null,
+      "savings": null,
+      "currency": ""
+    },
+    {
+      "id": "/subscriptions/11111111-1111-4111-8111-111111111111/resourceGroups/rg-northstar-commerce/providers/Microsoft.Web/serverfarms/asp-northstar-legacy/providers/Microsoft.Advisor/recommendations/aaaaaaaa-1000-4000-8000-000000000002",
+      "resourceId": "/subscriptions/11111111-1111-4111-8111-111111111111/resourcegroups/rg-northstar-commerce/providers/microsoft.web/serverfarms/asp-northstar-legacy",
+      "category": "Cost",
+      "impact": "High",
+      "problem": "App Service plan has no apps",
+      "solution": "Delete the plan to stop its charges",
+      "annualSavings": 664.32,
+      "savings": 55.36,
+      "currency": "EUR"
+    },
+    {
+      "id": "/subscriptions/11111111-1111-4111-8111-111111111111/providers/Microsoft.Advisor/recommendations/aaaaaaaa-1000-4000-8000-000000000003",
+      "resourceId": "/subscriptions/11111111-1111-4111-8111-111111111111",
+      "category": "OperationalExcellence",
+      "impact": "Medium",
+      "problem": "Create Azure Service Health alerts",
+      "solution": "Create Azure Service Health alerts",
+      "annualSavings": null,
+      "savings": null,
+      "currency": ""
+    }
+  ],
+  "changes": [
+    {
+      "id": "/subscriptions/11111111-1111-4111-8111-111111111111/resourceGroups/rg-northstar-commerce/providers/Microsoft.Web/serverfarms/asp-northstar-commerce/providers/Microsoft.Resources/changes/c1",
+      "resourceId": "/subscriptions/11111111-1111-4111-8111-111111111111/resourceGroups/rg-northstar-commerce/providers/Microsoft.Web/serverfarms/asp-northstar-commerce",
+      "hoursAgo": 20,
+      "changeType": "Update",
+      "changedBy": "maria.kowalska@northstar.example",
+      "changedByType": "User",
+      "clientType": "Azure Portal",
+      "operation": "Microsoft.Web/serverfarms/write",
+      "changes": {
+        "sku.name": {
+          "previousValue": "TEST_IGNORED_CHANGE_VALUE",
+          "newValue": "TEST_IGNORED_CHANGE_VALUE"
+        },
+        "sku.tier": {
+          "previousValue": "TEST_IGNORED_CHANGE_VALUE",
+          "newValue": "TEST_IGNORED_CHANGE_VALUE"
+        }
+      }
+    },
+    {
+      "id": "/subscriptions/11111111-1111-4111-8111-111111111111/resourceGroups/rg-northstar-data/providers/Microsoft.Sql/servers/sql-northstar-fulfillment/providers/Microsoft.Resources/changes/c2",
+      "resourceId": "/subscriptions/11111111-1111-4111-8111-111111111111/resourceGroups/rg-northstar-data/providers/Microsoft.Sql/servers/sql-northstar-fulfillment",
+      "hoursAgo": 18,
+      "changeType": "Update",
+      "changedBy": "c0ffee00-0000-4000-8000-0000000000a1",
+      "changedByType": "AppId",
+      "clientType": "Azure CLI",
+      "operation": "Microsoft.Sql/servers/write",
+      "changes": {
+        "properties.publicNetworkAccess": {
+          "previousValue": "TEST_IGNORED_CHANGE_VALUE",
+          "newValue": "TEST_IGNORED_CHANGE_VALUE"
+        }
+      }
+    },
+    {
+      "id": "/subscriptions/11111111-1111-4111-8111-111111111111/resourceGroups/rg-northstar-data/providers/Microsoft.Network/privateEndpoints/pe-fulfillment-sql/providers/Microsoft.Resources/changes/c3",
+      "resourceId": "/subscriptions/11111111-1111-4111-8111-111111111111/resourceGroups/rg-northstar-data/providers/Microsoft.Network/privateEndpoints/pe-fulfillment-sql",
+      "hoursAgo": 18,
+      "changeType": "Create",
+      "changedBy": "c0ffee00-0000-4000-8000-0000000000a1",
+      "changedByType": "AppId",
+      "clientType": "Azure CLI",
+      "operation": "Microsoft.Network/privateEndpoints/write",
+      "changes": {}
+    },
+    {
+      "id": "/subscriptions/11111111-1111-4111-8111-111111111111/resourceGroups/rg-northstar-commerce/providers/Microsoft.Cache/redis/legacy-orders-cache/providers/Microsoft.Resources/changes/c4",
+      "resourceId": "/subscriptions/11111111-1111-4111-8111-111111111111/resourceGroups/rg-northstar-commerce/providers/Microsoft.Cache/redis/legacy-orders-cache",
+      "hoursAgo": 6,
+      "changeType": "Delete",
+      "changedBy": "jan.nowak@northstar.example",
+      "changedByType": "User",
+      "clientType": "Azure Portal",
+      "operation": "Microsoft.Cache/redis/delete",
+      "changes": {}
+    },
+    {
+      "id": "/subscriptions/11111111-1111-4111-8111-111111111111/resourceGroups/rg-northstar-messaging/providers/Microsoft.ServiceBus/namespaces/sb-northstar-orders/providers/Microsoft.Resources/changes/c5",
+      "resourceId": "/subscriptions/11111111-1111-4111-8111-111111111111/resourceGroups/rg-northstar-messaging/providers/Microsoft.ServiceBus/namespaces/sb-northstar-orders",
+      "hoursAgo": 3,
+      "changeType": "Update",
+      "changedBy": "System",
+      "changedByType": "System",
+      "clientType": "Unspecified",
+      "operation": "Unspecified",
+      "changes": {
+        "properties.status": {
+          "previousValue": "TEST_IGNORED_CHANGE_VALUE",
+          "newValue": "TEST_IGNORED_CHANGE_VALUE"
+        }
+      }
+    },
+    {
+      "id": "/subscriptions/11111111-1111-4111-8111-111111111111/resourceGroups/rg-northstar-messaging/providers/Microsoft.EventHub/namespaces/eh-northstar-telemetry/providers/Microsoft.Resources/changes/c6",
+      "resourceId": "/subscriptions/11111111-1111-4111-8111-111111111111/resourceGroups/rg-northstar-messaging/providers/Microsoft.EventHub/namespaces/eh-northstar-telemetry",
+      "hoursAgo": 400,
+      "changeType": "Update",
+      "changedBy": "jan.nowak@northstar.example",
+      "changedByType": "User",
+      "clientType": "Azure Portal",
+      "operation": "Microsoft.EventHub/namespaces/write",
+      "changes": {
+        "properties.minimumTlsVersion": {
+          "previousValue": "TEST_IGNORED_CHANGE_VALUE",
+          "newValue": "TEST_IGNORED_CHANGE_VALUE"
+        }
+      }
+    },
+    {
+      "id": "/subscriptions/22222222-2222-4222-8222-222222222222/resourceGroups/rg-northstar-shared-connectivity/providers/Microsoft.Network/virtualNetworks/shared-transit-vnet/providers/Microsoft.Resources/changes/c7",
+      "resourceId": "/subscriptions/22222222-2222-4222-8222-222222222222/resourceGroups/rg-northstar-shared-connectivity/providers/Microsoft.Network/virtualNetworks/shared-transit-vnet",
+      "hoursAgo": 2,
+      "changeType": "Update",
+      "changedBy": "maria.kowalska@northstar.example",
+      "changedByType": "User",
+      "clientType": "Azure Portal",
+      "operation": "Microsoft.Network/virtualNetworks/write",
+      "changes": {
+        "properties.subnets": {
+          "previousValue": "TEST_IGNORED_CHANGE_VALUE",
+          "newValue": "TEST_IGNORED_CHANGE_VALUE"
+        }
+      }
+    }
+  ]
+}

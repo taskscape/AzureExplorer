@@ -15,6 +15,7 @@ internal sealed class AzureCliReplay
     private readonly JsonElement providers = Read("provider-show.json");
     private readonly JsonElement collections = Read("rest.json");
     private readonly JsonElement costs = Read("cost-query.json");
+    private readonly JsonElement graph = Read("resource-graph.json");
     private readonly Dictionary<string, JsonElement> details = Read("resource-show.json").EnumerateArray()
         .ToDictionary(resource => resource.GetProperty("id").GetString()!, StringComparer.OrdinalIgnoreCase);
 
@@ -22,6 +23,9 @@ internal sealed class AzureCliReplay
     public CollectorOptions Options { get; init; } = new();
     public bool ResourceGraphAvailable { get; init; } = true;
     public bool CostsAvailable { get; init; } = true;
+    public bool RecommendationsAvailable { get; init; } = true;
+    // Change history timestamps are relative to this moment.
+    public DateTimeOffset Now { get; init; } = DateTimeOffset.UtcNow;
     public int ResourceGraphPageSize { get; init; } = 8;
 
     public Task<AzureSnapshot> CaptureAsync(CancellationToken cancellationToken) =>
@@ -98,6 +102,17 @@ internal sealed class AzureCliReplay
                     subscriptionId = account.GetProperty("id").GetString(), name = account.GetProperty("name").GetString(),
                     tenantId = account.GetProperty("tenantId").GetString(), state = account.GetProperty("state").GetString()
                 })).ToArray(),
+            AzureCollector.DefenderQuery => Recommendations("defender", subscriptions),
+            AzureCollector.AdvisorQuery => Recommendations("advisor", subscriptions),
+            var changes when changes == AzureCollector.ChangeQuery(Options.ChangeDays) => Recommendations("changes", subscriptions)
+                .Select(row => JsonSerializer.SerializeToElement(new
+                {
+                    id = row.GetProperty("id").GetString(), resourceId = row.GetProperty("resourceId").GetString(),
+                    changedAt = Now.AddHours(-row.GetProperty("hoursAgo").GetInt32()).ToString("O"),
+                    changeType = row.GetProperty("changeType").GetString(), changedBy = row.GetProperty("changedBy").GetString(),
+                    changedByType = row.GetProperty("changedByType").GetString(), clientType = row.GetProperty("clientType").GetString(),
+                    operation = row.GetProperty("operation").GetString(), changes = row.GetProperty("changes")
+                })).ToArray(),
             _ => throw new InvalidDataException("Unexpected Resource Graph query.")
         };
 
@@ -109,6 +124,15 @@ internal sealed class AzureCliReplay
         if (next < rows.Length)
             result["$skipToken"] = $"offset-{next}";
         return JsonSerializer.SerializeToElement(result);
+    }
+
+    // Defender, Advisor and change history rows for the requested subscriptions, as Resource Graph scopes them.
+    private JsonElement[] Recommendations(string table, HashSet<string> subscriptions)
+    {
+        if (!RecommendationsAvailable)
+            throw new InvalidOperationException("Simulated Resource Graph refusal for " + table + ".");
+        return graph.GetProperty(table).EnumerateArray()
+            .Where(row => subscriptions.Contains(row.GetProperty("resourceId").GetString()!.Split('/')[2])).ToArray();
     }
 
     private JsonElement Cost(string url, string body, string subscription)

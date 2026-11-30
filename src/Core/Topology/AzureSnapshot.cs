@@ -6,9 +6,9 @@ namespace AzureArchitecture.Topology;
 public sealed record AzureSnapshot(
     int Version, DateTimeOffset CapturedAt, SubscriptionInfo[] Subscriptions,
     ResourceGroup[] Groups, TopologyResource[] Resources, Connection[] Connections, string[] Notices,
-    CostSummary? Costs = null)
+    CostSummary? Costs = null, AzureRecommendation[]? Recommendations = null, ChangeLog? ChangeLog = null)
 {
-    public const int CurrentVersion = 3;
+    public const int CurrentVersion = 4;
     public static JsonSerializerOptions Json { get; } = new(JsonSerializerDefaults.Web)
     {
         WriteIndented = true,
@@ -50,7 +50,12 @@ public sealed record AzureSnapshot(
                 ids.Contains(link.From) && ids.Contains(link.To) && link.Channel is not null && link.Evidence is not null) &&
             Notices.All(notice => notice is not null) &&
             (Costs is null || Costs.Resources is not null && Costs.From <= Costs.To &&
-                Costs.Resources.All(cost => cost is not null && !string.IsNullOrWhiteSpace(cost.ResourceId) && cost.Currency is not null));
+                Costs.Resources.All(cost => cost is not null && !string.IsNullOrWhiteSpace(cost.ResourceId) && cost.Currency is not null)) &&
+            (Recommendations is null || Recommendations.All(recommendation => recommendation is not null &&
+                !string.IsNullOrWhiteSpace(recommendation.ResourceId) && !string.IsNullOrWhiteSpace(recommendation.Title) &&
+                recommendation.Category is not null)) &&
+            (ChangeLog is null || ChangeLog.Records is not null && ChangeLog.Records.All(record => record is not null &&
+                !string.IsNullOrWhiteSpace(record.ResourceId) && record.ChangeType is not null && record.Properties is not null));
     }
 }
 
@@ -80,6 +85,28 @@ public sealed record Connection(
 public sealed record CostSummary(DateOnly From, DateOnly To, ResourceCost[] Resources);
 
 public sealed record ResourceCost(string ResourceId, decimal Amount, string Currency);
+
+public enum RecommendationSource { Defender, Advisor }
+
+// An unhealthy Microsoft Defender for Cloud assessment or an Azure Advisor recommendation, read from Resource Graph.
+// Advisor categories are Cost, Security, HighAvailability, OperationalExcellence and Performance. Defender
+// assessments use Security. Savings are Advisor's estimate, yearly when Advisor reports a yearly amount.
+public sealed record AzureRecommendation(
+    string ResourceId, RecommendationSource Source, string Category, FindingSeverity Severity, string Title,
+    string? Action = null, decimal? Savings = null, string? Currency = null, bool SavingsPerYear = false);
+
+// Who changed which resource, from Resource Graph change history, which keeps 14 days. Only the names of the
+// changed properties are kept, never their values. Collected only when requested, because ChangedBy can be a
+// person's sign-in name.
+public sealed record ChangeLog(DateTimeOffset From, ResourceChangeRecord[] Records);
+
+public sealed record ResourceChangeRecord(
+    string ResourceId, DateTimeOffset ChangedAt, string ChangeType, string? ChangedBy, string? ChangedByType,
+    string? ClientType, string? Operation, string[] Properties)
+{
+    // Background changes that Azure made without a user or application request.
+    [JsonIgnore] public bool BySystem => string.Equals(ChangedByType, "System", StringComparison.OrdinalIgnoreCase);
+}
 
 // Resource groups and subscriptions are addressed by their ARM IDs, so equally named groups stay apart.
 public static class ArmScope

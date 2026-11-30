@@ -33,7 +33,8 @@ internal static class VisualiserApplication
                 ManagementGroup = builder.Configuration["Architecture:ManagementGroup"],
                 Tags = TagFilter.Parse(builder.Configuration["Architecture:TagKeys"]),
                 Costs = costDays > 0,
-                CostDays = Math.Max(1, costDays)
+                CostDays = Math.Max(1, costDays),
+                ChangeDays = Math.Clamp(builder.Configuration.GetValue("Architecture:ChangeDays", 0), 0, AzureCollector.MaximumChangeDays)
             };
             var cli = string.Equals(builder.Configuration["Architecture:Transport"], "cli", StringComparison.OrdinalIgnoreCase);
             return token => new AzureCollector(cli ? new AzureCli().ReadAsync : services.GetRequiredService<AzureRestTransport>().ReadAsync,
@@ -41,13 +42,17 @@ internal static class VisualiserApplication
         });
         builder.Services.AddSingleton<TopologyRefreshService>();
         builder.Services.AddHostedService(services => services.GetRequiredService<TopologyRefreshService>());
+        // Optional Microsoft Entra ID sign-in for a hosted deployment. The default is local access without sign-in.
+        TopologyAccess.Add(builder);
         configure?.Invoke(builder);
 
         var app = builder.Build();
+        TopologyAccess.UseForwardedHeaders(app);
         if (!app.Environment.IsDevelopment())
             app.UseExceptionHandler("/Error", createScopeForErrors: true);
 
         app.UseStatusCodePagesWithReExecute("/not-found", createScopeForStatusCodePages: true);
+        TopologyAccess.UseSignIn(app);
         app.UseAntiforgery();
         app.MapStaticAssets();
         app.MapRazorComponents<App>().AddInteractiveServerRenderMode();

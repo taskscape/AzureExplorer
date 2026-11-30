@@ -56,6 +56,7 @@
                 @Heading("Location", InventorySort.Location)
                 @Heading("Source", InventorySort.Source)
                 @Heading("Exposure", InventorySort.Exposure)
+                @Heading("Dependents", InventorySort.Dependents)
                 @if (showCost) { @Heading("Cost", InventorySort.Cost) }
                 @if (showTags) { <th>Tags</th> }
             </tr>
@@ -68,6 +69,7 @@
                 <td><button @onclick="() => Navigator.OpenResource(resource.Id)"><Icon Name="@ResourceIcon.For(resource.Type)" /> @resource.Name</button></td>
                 <td>@resource.Type</td><td>@Index.GroupTitle(Index.GroupKey(resource))</td><td>@resource.Location</td><td>@Index.ResourceSource(resource)</td>
                 <td>@if (!resource.External) { <span class="exposure @exposure.ToString().ToLowerInvariant()">@Labels.Exposure(exposure)</span> }</td>
+                <td class="number">@(Index.IsRoot(resource.Id) ? Index.Dependents(resource.Id).ToString() : "")</td>
                 @if (showCost) { <td class="number">@Index.OwnCost(resource.Id)</td> }
                 @if (showTags) { <td class="tag-cell">@resource.Tags</td> }
             </tr>

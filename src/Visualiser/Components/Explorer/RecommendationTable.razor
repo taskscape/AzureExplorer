@@ -1,0 +1,37 @@
+@* Defender for Cloud and Azure Advisor recommendations, most severe first, each opening its resource. *@
+<table class="inventory-table changes-table" aria-label="@Label">
+    <tbody>
+    @foreach (var item in Items)
+    {
+        var resource = Index.Find(item.ResourceId);
+        <tr>
+            <td><span class="severity @item.Severity.ToString().ToLowerInvariant()">@item.Severity</span></td>
+            <td>
+                @if (resource is not null)
+                {
+                    <button @onclick="() => Navigator.OpenResource(resource.Id)"><Icon Name="@ResourceIcon.For(resource.Type)" /> @resource.Name</button>
+                }
+                else
+                {
+                    <span>@Scope(item.ResourceId)</span>
+                }
+            </td>
+            <td><strong>@item.Title</strong>@if (item.Action is { } action) { <div class="tag-cell">@action</div> }</td>
+            <td class="tag-cell">@(Labels.Savings(item) ?? Labels.Source(item.Source))</td>
+        </tr>
+    }
+    </tbody>
+</table>
+
+@code {
+    [CascadingParameter] private ExplorerModel Model { get; set; } = null!;
+    [CascadingParameter] private ExplorerNavigator Navigator { get; set; } = null!;
+    [Parameter, EditorRequired] public AzureRecommendation[] Items { get; set; } = [];
+    [Parameter, EditorRequired] public string Label { get; set; } = "";
+
+    private TopologyIndex Index => Model.Index;
+
+    // A recommendation for a whole subscription or resource group, or for a resource outside the inventory.
+    private string Scope(string id) => ArmScope.TryParseScope(id, out var subscription, out var group)
+        ? group ?? Index.SubscriptionName(subscription) : Index.Name(id);
+}

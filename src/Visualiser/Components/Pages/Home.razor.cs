@@ -1,3 +1,4 @@
+using System.Security.Claims;
 using System.Text;
 using AzureArchitecture.Topology;
 using AzureArchitecture.Visualiser.Components.Explorer;
@@ -27,6 +28,9 @@ public partial class Home : IDisposable
     [SupplyParameterFromQuery(Name = "depth")] public int? DepthParameter { get; set; }
     [SupplyParameterFromQuery(Name = "children")] public bool? ChildrenParameter { get; set; }
     [SupplyParameterFromQuery(Name = "exposed")] public bool? ExposedParameter { get; set; }
+    [SupplyParameterFromQuery(Name = "gov")] public bool? GovernanceParameter { get; set; }
+    [SupplyParameterFromQuery(Name = "all")] public bool? AllParameter { get; set; }
+    [Inject] private IConfiguration Configuration { get; set; } = null!;
     [SupplyParameterFromQuery(Name = "type")] public string? TypeParameter { get; set; }
     [SupplyParameterFromQuery(Name = "location")] public string? LocationParameter { get; set; }
     [SupplyParameterFromQuery(Name = "sub")] public string? SubscriptionParameter { get; set; }
@@ -39,6 +43,8 @@ public partial class Home : IDisposable
     private TopologyIndex? index;
     private object? indexKey;
     private ExplorerModel? model;
+    private ClaimsPrincipal user = new(new ClaimsIdentity());
+    private int cardLimit = ExplorerModel.DefaultCardLimit;
     private string searchText = "";
     private CancellationTokenSource? searchDelay;
     private string? baselineName;
@@ -67,8 +73,18 @@ public partial class Home : IDisposable
     protected override void OnInitialized()
     {
         navigator = new ExplorerNavigator(Navigation, CancelSearch);
+        cardLimit = Math.Max(0, Configuration.GetValue("Architecture:MapCardLimit", ExplorerModel.DefaultCardLimit));
         TopologyService.Changed += OnServiceChanged;
     }
+
+    // Refreshing Azure and analysing documents act with the server's identity, so sign-in can keep them to operators.
+    protected override async Task OnInitializedAsync() => user = (await Authentication.GetAuthenticationStateAsync()).User;
+
+    private bool CanOperate => Access.CanOperate(user);
+
+    private string OperatorHint => $"Needs the {Access.OperatorRole} role";
+
+    private void SignOut() => Navigation.NavigateTo(TopologyAccess.SignOutPath, forceLoad: true);
 
     protected override async Task OnParametersSetAsync()
     {
@@ -88,6 +104,8 @@ public partial class Home : IDisposable
             Depth = DepthParameter is >= 1 and <= 20 ? DepthParameter : null,
             ShowChildren = ChildrenParameter == true,
             ExposedOnly = ExposedParameter == true,
+            ShowGovernance = GovernanceParameter == true,
+            ShowAll = AllParameter == true,
             TypeFilter = Blank(TypeParameter),
             LocationFilter = Blank(LocationParameter),
             SubscriptionFilter = Blank(SubscriptionParameter),
@@ -124,7 +142,7 @@ public partial class Home : IDisposable
             index = new TopologyIndex(state, options.ShowDocumentation, options.GroupBy, baseline);
             indexKey = key;
         }
-        model = new ExplorerModel(index, options, model);
+        model = new ExplorerModel(index, options, model, cardLimit);
 
         if (model.View == ExplorerView.Changes && !ReferenceEquals(timelineFor, state.History))
         {
@@ -164,9 +182,10 @@ public partial class Home : IDisposable
         return known.Fingerprint;
     }
 
-    private Task RefreshAzure() => TopologyService.RefreshAzureAsync(lifetime.Token);
+    // Checked here as well as on the buttons, because a disabled button doesn't stop a crafted event.
+    private Task RefreshAzure() => CanOperate ? TopologyService.RefreshAzureAsync(lifetime.Token) : Task.CompletedTask;
 
-    private Task AnalyseDocuments() => TopologyService.AnalyseDocumentsAsync(lifetime.Token);
+    private Task AnalyseDocuments() => CanOperate ? TopologyService.AnalyseDocumentsAsync(lifetime.Token) : Task.CompletedTask;
 
     private void CancelSearch()
     {
@@ -212,6 +231,18 @@ public partial class Home : IDisposable
             _ => ($"{stem}.csv", "text/csv", DiagramExport.Csv(Model.InventoryRows()))
         };
         await Js.InvokeVoidAsync("azureTopology.download", lifetime.Token, file, type, text);
+    }
+
+    // The report always shows the overview chart, whatever the current view, with the same documentation choice,
+    // tag grouping and comparison.
+    private async Task DownloadReportAsync()
+    {
+        if (State.Snapshot is not { } snapshot)
+            return;
+        var overview = new ExplorerModel(Index, new ExplorerOptions { View = ExplorerView.Overview }, cardLimit: cardLimit).Layout;
+        var now = DateTimeOffset.UtcNow;
+        var file = $"azure-topology-report-{Slug(snapshot.Title)}-{now:yyyyMMdd-HHmm}.html";
+        await Js.InvokeVoidAsync("azureTopology.download", lifetime.Token, file, "text/html", ReportExport.Html(Index, overview, now));
     }
 
     private static string Slug(string value)

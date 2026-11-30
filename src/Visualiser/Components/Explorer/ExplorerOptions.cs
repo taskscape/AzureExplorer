@@ -1,12 +1,12 @@
 namespace AzureArchitecture.Visualiser.Components.Explorer;
 
-internal enum ExplorerView { Overview, ResourceMap, Inventory, Changes, Drift, Security }
+internal enum ExplorerView { Overview, ResourceMap, Inventory, Changes, Drift, Security, Resilience, Cleanup }
 
 // Impact reaches everything that depends on a node or receives data from it. Dependencies reaches everything the
 // node depends on or receives data from. Neighbourhood follows relationships in either direction.
 internal enum TraceMode { Off, Impact, Dependencies, Neighbourhood }
 
-internal enum InventorySort { Name, Type, Group, Location, Source, Exposure, Cost }
+internal enum InventorySort { Name, Type, Group, Location, Source, Exposure, Cost, Dependents }
 
 // Everything the address describes, so a view can be bookmarked, shared and retraced with Back and Forward.
 internal sealed record ExplorerOptions
@@ -25,6 +25,10 @@ internal sealed record ExplorerOptions
     public int? Depth { get; init; }
     public bool ShowChildren { get; init; }
     public bool ExposedOnly { get; init; }
+    // Role and policy assignments, budgets and diagnostic settings on the resource map.
+    public bool ShowGovernance { get; init; }
+    // Draws every card of a chart that has more than the card limit.
+    public bool ShowAll { get; init; }
     public string? TypeFilter { get; init; }
     public string? LocationFilter { get; init; }
     public string? SubscriptionFilter { get; init; }
@@ -39,6 +43,8 @@ internal sealed record ExplorerOptions
         "changes" => ExplorerView.Changes,
         "drift" => ExplorerView.Drift,
         "security" => ExplorerView.Security,
+        "resilience" => ExplorerView.Resilience,
+        "cleanup" => ExplorerView.Cleanup,
         _ => ExplorerView.Overview
     };
 
@@ -49,6 +55,8 @@ internal sealed record ExplorerOptions
         ExplorerView.Changes => "changes",
         ExplorerView.Drift => "drift",
         ExplorerView.Security => "security",
+        ExplorerView.Resilience => "resilience",
+        ExplorerView.Cleanup => "cleanup",
         _ => null
     };
 

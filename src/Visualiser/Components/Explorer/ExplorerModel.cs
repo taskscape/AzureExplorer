@@ -13,15 +13,19 @@ internal sealed record TraceResult(string Root, TraceMode Mode, int? Depth, Trac
 // only the selection changed.
 internal sealed class ExplorerModel
 {
+    // A chart draws at most this many cards unless asked to show all, so a large estate stays quick to draw and read.
+    public const int DefaultCardLimit = 250;
     private static readonly StringComparer Ids = StringComparer.OrdinalIgnoreCase;
     private MapLayout? layout;
     private TraceResult? trace;
+    private int total;
     private Connection[]? inspected;
     private TopologyResource[]? inventory;
 
-    public ExplorerModel(TopologyIndex index, ExplorerOptions requested, ExplorerModel? previous = null)
+    public ExplorerModel(TopologyIndex index, ExplorerOptions requested, ExplorerModel? previous = null, int cardLimit = DefaultCardLimit)
     {
         Index = index;
+        CardLimit = Math.Max(0, cardLimit);
         var options = requested with { GroupBy = index.GroupBy, Query = requested.Query.Trim() };
         if (options.View != ExplorerView.Overview)
             options = options with { Group = null, Resource = null };
@@ -37,8 +41,11 @@ internal sealed class ExplorerModel
         if (options.Selection is not null && SelectedNode is null)
             Options = options with { Selection = null };
 
-        if (previous is not null && ReferenceEquals(previous.Index, index) && Equals(previous.LayoutKey, LayoutKey))
-            (layout, trace) = (previous.layout, previous.trace);
+        // A limited chart is laid out again when the selection is one of the cards it left off.
+        if (previous is not null && ReferenceEquals(previous.Index, index) && Equals(previous.LayoutKey, LayoutKey) &&
+            (previous.layout is not { } earlier || earlier.Cards.Length == previous.total || Selection is null ||
+                earlier.Cards.Any(card => Ids.Equals(card.Node.Key, Selection))))
+            (layout, trace, total) = (previous.layout, previous.trace, previous.total);
 
         static ExplorerOptions Reset(ExplorerOptions options) =>
             options with { View = ExplorerView.Overview, Group = null, Resource = null, Selection = null };
@@ -57,8 +64,27 @@ internal sealed class ExplorerModel
     public bool GroupLevel => View == ExplorerView.Overview && ScopeGroup is null && ScopeResource is null;
     public bool Folded => IsFullMap && !Options.ShowChildren && Query.Length == 0;
 
+    // Governance resources stay off the resource map unless asked for, or traced from.
+    public bool ShowGovernance => Options.ShowGovernance ||
+        Options.Trace != TraceMode.Off && Index.FindAny(Selection) is { } selected && Index.IsGovernance(selected);
+
     private object LayoutKey => (View, ScopeGroup, ScopeResource, Query, Options.FlowOnly, Options.ShowReferences, Options.ShowChildren,
-        Options.ExposedOnly, (Options.Trace, Options.Depth, Options.Trace == TraceMode.Off ? null : Selection));
+        Options.ExposedOnly, ShowGovernance, (Options.Trace, Options.Depth, Options.Trace == TraceMode.Off ? null : Selection),
+        (Options.ShowAll, CardLimit));
+
+    public int CardLimit { get; }
+
+    // How many cards the chart would draw without the limit, and whether some were left off.
+    public int TotalCards
+    {
+        get
+        {
+            _ = Layout;
+            return total;
+        }
+    }
+
+    public bool Limited => Layout.Cards.Length < TotalCards;
 
     public string Title => ScopeResource is not null ? Index.FindAny(ScopeResource)?.Name ?? "Resource"
         : ScopeGroup is not null ? Index.GroupTitle(ScopeGroup)
@@ -69,6 +95,8 @@ internal sealed class ExplorerModel
             ExplorerView.Changes => "Changes",
             ExplorerView.Drift => "Documentation drift",
             ExplorerView.Security => "Security review",
+            ExplorerView.Resilience => "Resilience",
+            ExplorerView.Cleanup => "Cleanup",
             _ => "Azure topology"
         };
 
@@ -81,6 +109,8 @@ internal sealed class ExplorerModel
             ExplorerView.Changes => "Resources, settings and Azure relationships added, removed or changed since an earlier capture.",
             ExplorerView.Drift => "Documented relationships compared with the captured Azure configuration.",
             ExplorerView.Security => "Network exposure and settings that weaken security, read from the captured configuration.",
+            ExplorerView.Resilience => "Resources others depend on, and whether they survive the loss of an availability zone.",
+            ExplorerView.Cleanup => "Resources that nothing uses, empty resource groups and Azure Advisor cost recommendations.",
             _ => Index.GroupBy is null ? "Explore resource groups, dependencies and data flows."
                 : $"Explore resources grouped by their {Index.GroupBy} tag."
         };
@@ -90,7 +120,7 @@ internal sealed class ExplorerModel
         get
         {
             if (layout is null)
-                (layout, trace) = Build();
+                (layout, trace, total) = Build();
             return layout;
         }
     }
@@ -139,19 +169,39 @@ internal sealed class ExplorerModel
         ? Index.Find(id) is { } resource && Ids.Equals(Index.GroupKey(resource), selected.Group)
         : Ids.Equals(id, selected.Key) || id.StartsWith(selected.Key + "/", StringComparison.OrdinalIgnoreCase);
 
-    private (MapLayout, TraceResult?) Build()
+    private (MapLayout, TraceResult?, int) Build()
     {
         var (nodes, endpoint) = ScopeResource is not null && Index.FindAny(ScopeResource) is { } resource ? ResourceChart(resource)
             : ScopeGroup is not null ? GroupChart(ScopeGroup)
             : View == ExplorerView.ResourceMap ? FullChart() : Overview();
         var visible = nodes.DistinctBy(node => node.Key, Ids).ToArray();
         var edges = Edges(visible, endpoint);
+        TraceResult? traced = null;
         if (TraceRoot(visible, endpoint) is { } root)
-        {
-            var result = ApplyTrace(visible, edges, root);
-            return (MapLayout.Fit(result.Nodes, result.Edges), result.Trace);
-        }
-        return (MapLayout.Fit(visible, edges), null);
+            (visible, edges, traced) = ApplyTrace(visible, edges, root);
+        var count = visible.Length;
+        if (CardLimit > 0 && !Options.ShowAll && visible.Length > CardLimit)
+            (visible, edges) = Limit(visible, edges, traced, endpoint);
+        return (MapLayout.Fit(visible, edges), traced, count);
+    }
+
+    // Keeps the selection, the opened resource and the trace root, then the nearest cards of a trace or otherwise
+    // the most connected ones. Unlinked cards go first, because they add least to the picture.
+    private (MapNode[], MapEdge[]) Limit(MapNode[] nodes, MapEdge[] edges, TraceResult? traced, Func<string, string?> endpoint)
+    {
+        var keys = nodes.Select(node => node.Key).ToHashSet(Ids);
+        var pinned = new[] { Selection, ScopeResource, traced?.Root }.OfType<string>()
+            .Select(key => keys.Contains(key) ? key : endpoint(key)).OfType<string>().ToHashSet(Ids);
+        var degree = edges.SelectMany(edge => new[] { edge.From, edge.To }).GroupBy(key => key, Ids)
+            .ToDictionary(group => group.Key, group => group.Count(), Ids);
+        var distance = traced?.Reached.ToDictionary(step => step.Node.Key, step => step.Distance, Ids);
+        var kept = nodes.OrderByDescending(node => pinned.Contains(node.Key))
+            .ThenBy(node => distance?.GetValueOrDefault(node.Key) ?? 0)
+            .ThenByDescending(node => degree.GetValueOrDefault(node.Key))
+            .ThenBy(node => node.Name, Ids).ThenBy(node => node.Key, Ids)
+            .Take(CardLimit).Select(node => node.Key).ToHashSet(Ids);
+        return (nodes.Where(node => kept.Contains(node.Key)).ToArray(),
+            edges.Where(edge => kept.Contains(edge.From) && kept.Contains(edge.To)).ToArray());
     }
 
     private MapEdge[] Edges(MapNode[] nodes, Func<string, string?> endpoint)
@@ -173,13 +223,17 @@ internal sealed class ExplorerModel
     private (IEnumerable<MapNode>, Func<string, string?>) FullChart()
     {
         var candidates = Index.Diff is null ? Index.Resources : Index.Resources.Concat(Index.Ghosts);
+        var showGovernance = ShowGovernance;
         var nodes = candidates
+            .Where(resource => showGovernance || !Index.IsGovernance(resource))
             .Where(resource => Matches(resource) || Folded && Options.ExposedOnly && Index.HasExposedChild(resource.Id))
             .Where(resource => !Folded || Index.FindAny(resource.ParentId) is null)
             .OrderBy(Index.GroupKey, Ids).ThenBy(resource => resource.Id, Ids)
             .Select(resource => Index.ResourceNode(resource) is var node && Folded && !node.Exposed && Index.HasExposedChild(resource.Id)
                 ? node with { Exposed = true } : node);
-        return (nodes, Folded ? id => Index.RootOf(id) : id => id);
+        // A hidden governance resource takes its links with it, even when it is folded into another resource.
+        return (nodes, id => !showGovernance && Index.FindAny(id) is { } resource && Index.IsGovernance(resource) ? null
+            : Folded ? Index.RootOf(id) : id);
     }
 
     private (IEnumerable<MapNode>, Func<string, string?>) Overview()
@@ -266,34 +320,8 @@ internal sealed class ExplorerModel
     private (MapNode[] Nodes, MapEdge[] Edges, TraceResult Trace) ApplyTrace(MapNode[] nodes, MapEdge[] edges, string root)
     {
         var current = edges.Where(edge => !edge.Removed).ToArray();
-        var forward = current.ToLookup(edge => edge.From, Ids);
-        var backward = current.ToLookup(edge => edge.To, Ids);
-        var distance = new Dictionary<string, int>(Ids) { [root] = 0 };
-        var queue = new Queue<string>([root]);
-        var limit = Options.Depth ?? int.MaxValue;
-        while (queue.Count > 0)
-        {
-            var key = queue.Dequeue();
-            if (distance[key] >= limit)
-                continue;
-            // A dependency arrow points at what is relied on, but a data flow points at the receiver. Impact therefore
-            // follows dependencies backwards to their dependents and flows forwards to their receivers.
-            var next = Options.Trace switch
-            {
-                TraceMode.Impact => backward[key].Where(edge => !Flow(edge)).Select(edge => edge.From)
-                    .Concat(forward[key].Where(Flow).Select(edge => edge.To)),
-                TraceMode.Dependencies => forward[key].Where(edge => !Flow(edge)).Select(edge => edge.To)
-                    .Concat(backward[key].Where(Flow).Select(edge => edge.From)),
-                _ => backward[key].Select(edge => edge.From).Concat(forward[key].Select(edge => edge.To))
-            };
-            foreach (var neighbour in next)
-            {
-                if (distance.TryAdd(neighbour, distance[key] + 1))
-                    queue.Enqueue(neighbour);
-            }
-        }
-
-        static bool Flow(MapEdge edge) => edge.Links[0].Kind == ConnectionKind.DataFlow;
+        var distance = new TraceGraph(current.Select(edge => (edge.From, edge.To, edge.Links[0].Kind == ConnectionKind.DataFlow)))
+            .Distances(root, Options.Trace, Options.Depth);
         var reached = nodes.Where(node => distance.ContainsKey(node.Key)).ToArray();
         var kept = current.Where(edge => distance.ContainsKey(edge.From) && distance.ContainsKey(edge.To)).ToArray();
         var steps = reached.Where(node => !Ids.Equals(node.Key, root))
@@ -319,6 +347,7 @@ internal sealed class ExplorerModel
             InventorySort.Source => Index.ResourceSource(resource),
             InventorySort.Exposure => -(int)Index.ExposureOf(resource),
             InventorySort.Cost => -(Index.OwnCost(resource.Id) is null ? -1m : OwnAmount(resource.Id)),
+            InventorySort.Dependents => -(Index.IsRoot(resource.Id) ? Index.Dependents(resource.Id) : -1),
             _ => resource.Name.ToUpperInvariant()
         };
         var ordered = Options.Descending ? resources.OrderByDescending(Key) : resources.OrderBy(Key);
@@ -333,7 +362,10 @@ internal sealed class ExplorerModel
     public string[] SourceValues => Index.Resources.Select(Index.ResourceSource).Distinct().Order(StringComparer.Ordinal).ToArray();
 
     public IEnumerable<string[]> InventoryRows() =>
-        new[] { new[] { "Name", "Type", "Group", "Location", "Subscription", "Source", "Tags", "ID", "Exposure", "Cost", "Currency" } }
+        new[]
+            {
+                new[] { "Name", "Type", "Group", "Location", "Subscription", "Source", "Tags", "ID", "Exposure", "Zone resilience", "Dependents", "Cost", "Currency" }
+            }
             .Concat(InventoryResources.Select(resource =>
             {
                 var costs = Index.Costs?.Resources.Where(cost => Ids.Equals(cost.ResourceId, resource.Id)).ToArray() ?? [];
@@ -343,6 +375,8 @@ internal sealed class ExplorerModel
                     resource.SubscriptionId.Length > 0 ? Index.SubscriptionName(resource.SubscriptionId) : "",
                     Index.ResourceSource(resource), resource.Tags?.ToString() ?? "", resource.Id,
                     resource.External ? "" : Index.ExposureOf(resource).ToString(),
+                    resource.External ? "" : Labels.Resilience(Index.ResilienceOf(resource).Level),
+                    Index.IsRoot(resource.Id) ? Index.Dependents(resource.Id).ToString(CultureInfo.InvariantCulture) : "",
                     costs.Length == 0 ? "" : costs.Sum(cost => cost.Amount).ToString("0.00", CultureInfo.InvariantCulture),
                     string.Join(" ", costs.Select(cost => cost.Currency).Distinct())
                 };

@@ -8,7 +8,7 @@ internal sealed class ExplorerNavigator(NavigationManager navigation, Action can
 {
     // Parameters that describe one view. They are cleared when another view is opened.
     private static readonly string[] ViewParameters =
-        ["q", "trace", "depth", "type", "location", "sub", "source", "sort", "desc"];
+        ["q", "trace", "depth", "type", "location", "sub", "source", "sort", "desc", "all"];
 
     public void Navigate(IReadOnlyDictionary<string, object?> changes, bool replace = false) =>
         navigation.NavigateTo(navigation.GetUriWithQueryParameters(changes), replace: replace);

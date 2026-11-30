@@ -32,6 +32,66 @@
             {
                 <p class="inspector-hint">Open the resource map to see added, changed and removed resources and links marked on the chart.</p>
             }
+            @if (Index.Snapshot?.ChangeLog is { } coverage && baseline.CapturedAt < coverage.From && !changes.IsEmpty)
+            {
+                <p class="inspector-hint">Azure change history starts @coverage.From.ToLocalTime().ToString("dd MMM yyyy · HH:mm"), so changes before then aren't attributed.</p>
+            }
+            @if (Index.SecurityChanges is { IsEmpty: false } security)
+            {
+                <h3 class="changes-heading">Security changes</h3>
+                <table class="inventory-table changes-table" aria-label="Security changes">
+                    <tbody>
+                    @foreach (var change in security.Exposed)
+                    {
+                        <tr>
+                            <td><span class="exposure public">Now public</span></td>
+                            <td>@ResourceCell(change.Resource.Id)</td>
+                            <td>@Index.Security.ExposureReason(change.Resource.Id)<div class="tag-cell">@WasText(change.Before)</div></td>
+                        </tr>
+                    }
+                    @foreach (var change in security.Closed)
+                    {
+                        <tr>
+                            <td><span class="exposure private">No longer public</span></td>
+                            <td>@ResourceCell(change.Resource.Id)</td>
+                            <td>@(change.After is null ? "Removed since the compared capture" : Index.Security.ExposureReason(change.Resource.Id) ?? "No network access setting was captured")</td>
+                        </tr>
+                    }
+                    @foreach (var finding in security.NewFindings)
+                    {
+                        <tr>
+                            <td><span class="severity @finding.Severity.ToString().ToLowerInvariant()">New · @finding.Severity</span></td>
+                            <td>@ResourceCell(finding.ResourceId)</td>
+                            <td><strong>@finding.Title</strong><div class="tag-cell">@finding.Detail</div></td>
+                        </tr>
+                    }
+                    @foreach (var item in security.NewRecommendations)
+                    {
+                        <tr>
+                            <td><span class="severity @item.Severity.ToString().ToLowerInvariant()">New · @item.Severity</span></td>
+                            <td>@ResourceCell(item.ResourceId)</td>
+                            <td><strong>@item.Title</strong><div class="tag-cell">@Labels.Source(item.Source)</div></td>
+                        </tr>
+                    }
+                    @foreach (var finding in security.ResolvedFindings)
+                    {
+                        <tr>
+                            <td><span class="exposure private">Resolved</span></td>
+                            <td>@ResourceCell(finding.ResourceId)</td>
+                            <td><strong>@finding.Title</strong><div class="tag-cell">@finding.Detail</div></td>
+                        </tr>
+                    }
+                    @foreach (var item in security.ResolvedRecommendations)
+                    {
+                        <tr>
+                            <td><span class="exposure private">Resolved</span></td>
+                            <td>@ResourceCell(item.ResourceId)</td>
+                            <td><strong>@item.Title</strong><div class="tag-cell">@Labels.Source(item.Source)</div></td>
+                        </tr>
+                    }
+                    </tbody>
+                </table>
+            }
             @if (changes.Added.Length > 0)
             {
                 <h3 class="changes-heading">Added resources</h3>
@@ -39,7 +99,7 @@
                     <tbody>
                     @foreach (var resource in changes.Added)
                     {
-                        <tr><td><button @onclick="() => Navigator.OpenResource(resource.Id)"><Icon Name="@ResourceIcon.For(resource.Type)" /> @resource.Name</button></td><td>@resource.Type</td><td>@GroupName(resource)</td></tr>
+                        <tr><td><button @onclick="() => Navigator.OpenResource(resource.Id)"><Icon Name="@ResourceIcon.For(resource.Type)" /> @resource.Name</button></td><td>@resource.Type</td><td>@GroupName(resource)</td>@if (Attributed) { <td class="tag-cell">@Labels.Actors(Index.ChangesSinceBaseline(resource.Id))</td> }</tr>
                     }
                     </tbody>
                 </table>
@@ -51,7 +111,7 @@
                     <tbody>
                     @foreach (var resource in changes.Removed)
                     {
-                        <tr><td>@resource.Name</td><td>@resource.Type</td><td>@GroupName(resource)</td></tr>
+                        <tr><td>@resource.Name</td><td>@resource.Type</td><td>@GroupName(resource)</td>@if (Attributed) { <td class="tag-cell">@Labels.Actors(Index.ChangesSinceBaseline(resource.Id))</td> }</tr>
                     }
                     </tbody>
                 </table>
@@ -63,7 +123,7 @@
                     <tbody>
                     @foreach (var change in changes.Changed)
                     {
-                        <tr><td><button @onclick="() => Navigator.OpenResource(change.After.Id)"><Icon Name="@ResourceIcon.For(change.After.Type)" /> @change.After.Name</button></td><td>@Labels.ChangeText(change)</td></tr>
+                        <tr><td><button @onclick="() => Navigator.OpenResource(change.After.Id)"><Icon Name="@ResourceIcon.For(change.After.Type)" /> @change.After.Name</button></td><td>@Labels.ChangeText(change)</td>@if (Attributed) { <td class="tag-cell">@Labels.Actors(Index.ChangesSinceBaseline(change.After.Id))</td> }</tr>
                     }
                     </tbody>
                 </table>
@@ -117,6 +177,35 @@
             </table>
         }
     }
+
+    @if (Index.Snapshot?.ChangeLog is { } log)
+    {
+        var recent = log.Records.Where(record => !record.BySystem).Take(50).ToArray();
+        <h3 class="changes-heading">Azure change history</h3>
+        <p class="inspector-hint">Changes Azure recorded since @log.From.ToLocalTime().ToString("dd MMM yyyy"), newest first. Background changes made by the Azure platform are left out.</p>
+        @if (recent.Length == 0)
+        {
+            <p class="inspector-hint">No user or application changed a resource in that time.</p>
+        }
+        else
+        {
+            <table class="inventory-table changes-table" aria-label="Azure change history">
+                <thead><tr><th>When</th><th>Resource</th><th>Change</th><th>By</th><th>Properties</th></tr></thead>
+                <tbody>
+                @foreach (var record in recent)
+                {
+                    <tr>
+                        <td>@record.ChangedAt.ToLocalTime().ToString("dd MMM · HH:mm")</td>
+                        <td>@ResourceCell(record.ResourceId)</td>
+                        <td>@record.ChangeType</td>
+                        <td>@Labels.Actor(record)</td>
+                        <td class="tag-cell">@PropertyList(record)</td>
+                    </tr>
+                }
+                </tbody>
+            </table>
+        }
+    }
 </div>
 
 @code {
@@ -126,6 +215,28 @@
     [Parameter] public string? CurrentFingerprint { get; set; }
 
     private TopologyIndex Index => Model.Index;
+
+    // Who made each change is shown when the capture includes Azure change history.
+    private bool Attributed => Index.Snapshot?.ChangeLog is not null;
+
+    // A current resource opens its chart. A removed one shows its name.
+    private RenderFragment ResourceCell(string id) => __builder =>
+    {
+        if (Index.Find(id) is { } resource)
+        {
+            <button @onclick="() => Navigator.OpenResource(resource.Id)"><Icon Name="@ResourceIcon.For(resource.Type)" /> @resource.Name</button>
+        }
+        else
+        {
+            <span>@Index.Name(id)</span>
+        }
+    };
+
+    private static string WasText(Exposure? before) =>
+        before is { } level ? $"Was {Labels.Exposure(level).ToLowerInvariant()}" : "Added since the compared capture";
+
+    private static string PropertyList(ResourceChangeRecord record) => string.Join(", ", record.Properties.Take(3)) +
+        (record.Properties.Length > 3 ? $" and {record.Properties.Length - 3} more" : "");
 
     private static string GroupName(TopologyResource resource) => resource.Group.Length > 0 ? resource.Group : "Subscription scope";
 

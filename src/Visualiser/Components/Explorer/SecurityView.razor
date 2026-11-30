@@ -37,6 +37,20 @@
             </table>
         }
 
+        <h3 class="changes-heading">Defender for Cloud and Azure Advisor</h3>
+        @if (Index.Snapshot.Recommendations is null)
+        {
+            <p class="inspector-hint">This capture doesn't include Defender for Cloud or Azure Advisor recommendations.</p>
+        }
+        else if (Index.Recommendations.Where(item => item.Category == "Security").ToArray() is { Length: > 0 } recommendations)
+        {
+            <RecommendationTable Items="recommendations" Label="Azure security recommendations" />
+        }
+        else
+        {
+            <p class="inspector-hint">Defender for Cloud and Azure Advisor report no security recommendations for the captured subscriptions.</p>
+        }
+
         var exposed = Index.Resources.Where(resource => !resource.External && review.ExposureOf(resource.Id) is Exposure.Public or Exposure.Restricted)
                .OrderByDescending(resource => review.ExposureOf(resource.Id)).ThenBy(resource => resource.Name, StringComparer.OrdinalIgnoreCase).ToArray();
         @if (exposed.Length > 0)

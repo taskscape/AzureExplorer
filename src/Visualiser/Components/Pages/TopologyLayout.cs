@@ -49,7 +49,8 @@ internal sealed record MapCard(MapNode Node, int Left, int Top, int Height);
 internal sealed record MapArrow(MapEdge Edge, string Path, string[] Labels, int Left, int LabelBottom, int Width);
 
 // A layered layout. Linked cards are ranked so arrows run downwards from dependent to dependency, ordered to
-// reduce crossings, and wrapped at three to eight columns depending on the size of the chart. Unlinked cards
+// reduce crossings, and wrapped at three to eight columns depending on the size of the chart, or more for a chart of
+// over a hundred cards. Unlinked cards
 // follow in a compact grid. Every arrow leaves its source from the bottom on its own labelled lane in the gap
 // below, uses the gutters between columns to pass other rows, and enters its target from the top, or from the
 // bottom when the target is not lower down.
@@ -58,6 +59,9 @@ internal sealed class MapLayout
     public const int CardWidth = 248;
     private const int MinColumns = 3;
     private const int MaxColumns = 8;
+    private const int MaxWideColumns = 40;
+    private const int WideChart = 100;
+    private static readonly int[] WideColumns = [10, 12, 14, 16, 20, 24, 28, 32, 36, 40];
     private const int Gutter = 150;
     private const int SideChannel = 70;
     private const int Margin = 24;
@@ -69,7 +73,8 @@ internal sealed class MapLayout
     // Larger charts use more columns, up to eight, so they grow in both directions instead of only downwards.
     public MapLayout(MapNode[] nodes, MapEdge[] edges, int? columns = null)
     {
-        var maxColumns = Math.Clamp(columns ?? (int)Math.Ceiling(Math.Sqrt(nodes.Length / 2.0)), MinColumns, MaxColumns);
+        var maxColumns = Math.Clamp(columns ?? (int)Math.Ceiling(Math.Sqrt(nodes.Length / 2.0)), MinColumns,
+            columns is null ? MaxColumns : MaxWideColumns);
         var index = new Dictionary<string, int>(Ids);
         for (var position = 0; position < nodes.Length; position++)
             index.TryAdd(nodes[position].Key, position);
@@ -189,14 +194,18 @@ internal sealed class MapLayout
 
     // Lays out a larger chart with each column count from three to eight and keeps the one that fits a panel of
     // the given width-to-height ratio at the largest scale. Arrow lanes make height hard to predict, so measuring
-    // beats a formula. Small charts keep the default.
+    // beats a formula. Small charts keep the default. A chart of over a hundred cards also tries wider layouts, so
+    // it grows sideways rather than into a strip that can't be fitted to the screen.
     public static MapLayout Fit(MapNode[] nodes, MapEdge[] edges, double aspect = 2)
     {
         if (nodes.Length <= 12)
             return new MapLayout(nodes, edges);
+        var widest = nodes.Length > WideChart
+            ? Math.Clamp((int)Math.Ceiling(Math.Sqrt(nodes.Length * aspect)), MaxColumns, MaxWideColumns) : MaxColumns;
+        var candidates = Enumerable.Range(MinColumns, MaxColumns - MinColumns + 1).Concat(WideColumns.TakeWhile(columns => columns <= widest));
         MapLayout? best = null;
         var bestSize = double.MaxValue;
-        for (var columns = MinColumns; columns <= MaxColumns; columns++)
+        foreach (var columns in candidates)
         {
             var candidate = new MapLayout(nodes, edges, columns);
             var size = Math.Max(candidate.Width / aspect, candidate.Height);

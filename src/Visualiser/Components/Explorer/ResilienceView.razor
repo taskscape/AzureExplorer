@@ -1,0 +1,90 @@
+@* Which resources others depend on, and whether they survive the loss of an availability zone. *@
+<div class="changes resilience-view">
+    @if (Index.Snapshot is not { } snapshot)
+    {
+        <div class="empty-map"><Icon Name="zones" Size="28" /><h2>Waiting for the first snapshot</h2></div>
+    }
+    else
+    {
+        var inventory = snapshot.Resources.Where(resource => !resource.External).ToArray();
+        var levels = inventory.GroupBy(resource => Index.ResilienceOf(resource).Level).ToDictionary(group => group.Key, group => group.Count());
+        <div class="change-summary" aria-label="Resilience summary">
+            <span class="chip added">@levels.GetValueOrDefault(ZoneResilience.ZoneRedundant) zone-redundant</span>
+            <span class="chip changed">@levels.GetValueOrDefault(ZoneResilience.SingleZone) in a single zone</span>
+            <span class="chip removed">@levels.GetValueOrDefault(ZoneResilience.NotZoneRedundant) not zone-redundant</span>
+            <span class="chip">@levels.GetValueOrDefault(ZoneResilience.Unknown) not determined</span>
+        </div>
+        <p class="inspector-hint">Zone resilience comes from the captured availability zones, zone redundancy settings and storage SKUs. Resources without them are not determined. Dependents counts the resources affected if one fails: those that depend on it or receive its data, directly or through others, on the relationships the resource map shows by default.</p>
+
+        <h3 class="changes-heading">Depended on without zone redundancy</h3>
+        @if (Index.AtRisk.Length == 0)
+        {
+            <p class="inspector-hint">No resource that others depend on was found in a single zone or without zone redundancy.</p>
+        }
+        else
+        {
+            <table class="inventory-table changes-table" aria-label="Resources at risk from a zone outage">
+                <thead><tr><th>Resource</th><th>Zone resilience</th><th>Dependents</th><th>Resource group</th><th></th></tr></thead>
+                <tbody>
+                @foreach (var resource in Index.AtRisk)
+                {
+                    var (level, reason) = Index.ResilienceOf(resource);
+                    <tr @key="resource.Id">
+                        <td><button @onclick="() => Navigator.OpenResource(resource.Id)"><Icon Name="@ResourceIcon.For(resource.Type)" /> @resource.Name</button></td>
+                        <td><span class="resilience @Css(level)">@Labels.Resilience(level)</span><div class="tag-cell">@reason</div></td>
+                        <td class="number">@Index.Dependents(resource.Id)@(Index.IsRoot(resource.Id) ? "" : $" through {Index.Name(Index.RootOf(resource.Id))}")</td>
+                        <td>@Index.GroupTitle(Index.GroupKey(resource))</td>
+                        <td><button @onclick="() => TraceImpact(resource.Id)">Trace impact</button></td>
+                    </tr>
+                }
+                </tbody>
+            </table>
+        }
+
+        var ranked = Index.Resources.Where(resource => Index.IsRoot(resource.Id) && !Index.IsGovernance(resource) && Index.Dependents(resource.Id) > 0)
+            .OrderByDescending(resource => Index.Dependents(resource.Id)).ThenBy(resource => resource.Name, StringComparer.OrdinalIgnoreCase)
+            .Take(20).ToArray();
+        <h3 class="changes-heading">Most depended-on resources</h3>
+        @if (ranked.Length == 0)
+        {
+            <p class="inspector-hint">No relationships between resources were found.</p>
+        }
+        else
+        {
+            <table class="inventory-table changes-table" aria-label="Most depended-on resources">
+                <thead><tr><th>Resource</th><th>Dependents</th><th>Zone resilience</th><th>Resource group</th><th></th></tr></thead>
+                <tbody>
+                @foreach (var resource in ranked)
+                {
+                    var level = Index.ResilienceOf(resource).Level;
+                    <tr @key="resource.Id">
+                        <td><button @onclick="() => Navigator.OpenResource(resource.Id)"><Icon Name="@ResourceIcon.For(resource.Type)" /> @resource.Name</button></td>
+                        <td class="number">@Index.Dependents(resource.Id)</td>
+                        <td>@if (!resource.External) { <span class="resilience @Css(level)">@Labels.Resilience(level)</span> }</td>
+                        <td>@Index.GroupTitle(Index.GroupKey(resource))</td>
+                        <td><button @onclick="() => TraceImpact(resource.Id)">Trace impact</button></td>
+                    </tr>
+                }
+                </tbody>
+            </table>
+        }
+
+        var reliability = Index.Recommendations.Where(item => item.Category == "HighAvailability").ToArray();
+        @if (reliability.Length > 0)
+        {
+            <h3 class="changes-heading">Azure Advisor reliability recommendations</h3>
+            <RecommendationTable Items="reliability" Label="Reliability recommendations" />
+        }
+    }
+</div>
+
+@code {
+    [CascadingParameter] private ExplorerModel Model { get; set; } = null!;
+    [CascadingParameter] private ExplorerNavigator Navigator { get; set; } = null!;
+
+    private TopologyIndex Index => Model.Index;
+
+    private void TraceImpact(string id) => Navigator.Trace(id, TraceMode.Impact, group: false, depth: null);
+
+    internal static string Css(ZoneResilience level) => level.ToString().ToLowerInvariant();
+}

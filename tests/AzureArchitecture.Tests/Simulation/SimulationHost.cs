@@ -14,13 +14,14 @@ internal sealed class SimulationHost(WebApplication app, TemporaryDirectory dire
     public TopologyRefreshService RefreshService => app.Services.GetRequiredService<TopologyRefreshService>();
 
     public static async Task<SimulationHost> StartAsync(int port, CancellationToken cancellationToken,
-        bool includeSnapshot = true, bool autoAnalyse = true, bool seedHistory = false)
+        bool includeSnapshot = true, bool autoAnalyse = true, bool seedHistory = false,
+        IEnumerable<string>? arguments = null, Action<WebApplicationBuilder>? configure = null)
     {
         var directory = new TemporaryDirectory();
         WebApplication? app = null;
         try
         {
-            var azure = new AzureCliReplay { Options = new() { Costs = true } };
+            var azure = new AzureCliReplay { Options = new() { Costs = true, ChangeDays = 7 } };
             var snapshotPath = Path.Combine(directory.Path, "snapshot.json");
             var docsPath = Path.Combine(directory.Path, "documentation");
             CopyDocumentation(docsPath);
@@ -36,7 +37,8 @@ internal sealed class SimulationHost(WebApplication app, TemporaryDirectory dire
                 "--contentRoot", VisualiserContentRoot(), "--urls", $"http://127.0.0.1:{port}",
                 "--Architecture:SnapshotPath", snapshotPath, "--Architecture:DocumentationPath", docsPath,
                 "--Architecture:AnalysisCachePath", Path.Combine(directory.Path, "analysis-cache"),
-                "--Architecture:AutoAnalyse", autoAnalyse ? "true" : "false", "--Architecture:RefreshSeconds", "1"
+                "--Architecture:AutoAnalyse", autoAnalyse ? "true" : "false", "--Architecture:RefreshSeconds", "1",
+                .. arguments ?? []
             ], builder =>
             {
                 builder.Logging.SetMinimumLevel(LogLevel.Warning);
@@ -45,6 +47,7 @@ internal sealed class SimulationHost(WebApplication app, TemporaryDirectory dire
                 builder.Services.AddSingleton(provider => new HttpClient(provider.GetRequiredService<DocumentAnalysisReplay>(), disposeHandler: false));
                 builder.Services.Replace(ServiceDescriptor.Transient(provider => provider.GetRequiredService<DocumentAnalysisReplay>()
                     .CreateExtractor(provider.GetRequiredService<HttpClient>(), builder.Configuration)));
+                configure?.Invoke(builder);
             });
             await app.StartAsync(cancellationToken);
             var host = new SimulationHost(app, directory);
@@ -90,6 +93,7 @@ internal sealed class SimulationHost(WebApplication app, TemporaryDirectory dire
 
     // A capture from the day before: the App Service plan ran a smaller SKU, the SQL server accepted public
     // traffic, the private endpoint did not exist yet, and a Redis cache that has since been deleted served the API.
+    // Defender for Cloud had not yet assessed the SQL server, and asked for private link on the cache.
     internal static AzureSnapshot EarlierCapture(AzureSnapshot current)
     {
         var plan = current.Resources.Single(resource => resource.Name == "asp-northstar-commerce");
@@ -112,7 +116,10 @@ internal sealed class SimulationHost(WebApplication app, TemporaryDirectory dire
                     _ => resource
                 }), cache],
             Connections = [.. current.Connections.Where(link => link.From != endpoint.Id && link.To != endpoint.Id),
-                new Connection(api.Id, cache.Id, ConnectionKind.Dependency, "Session cache", EvidenceSource.Azure, "properties.cache")]
+                new Connection(api.Id, cache.Id, ConnectionKind.Dependency, "Session cache", EvidenceSource.Azure, "properties.cache")],
+            Recommendations = current.Recommendations is null ? null :
+                [.. current.Recommendations.Where(item => !item.Title.StartsWith("SQL servers", StringComparison.Ordinal)),
+                    new AzureRecommendation(cache.Id, RecommendationSource.Defender, "Security", FindingSeverity.Medium, "Azure Cache for Redis should use private link")]
         };
     }
 

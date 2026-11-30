@@ -3,8 +3,8 @@ using System.Text.Json.Serialization;
 
 namespace AzureArchitecture.Topology;
 
-// A short list of network and security settings read from a resource's ARM properties. Secrets, connection
-// strings and application settings are never read, and addresses are not kept.
+// A short list of network, security and zone resilience settings read from a resource's ARM properties. Secrets,
+// connection strings and application settings are never read, and addresses are not kept.
 [JsonConverter(typeof(NameValueSetJsonConverter<SettingSet>))]
 public sealed class SettingSet(IEnumerable<KeyValuePair<string, string>> settings) : NameValueSet(settings), INameValueSet<SettingSet>
 {
@@ -17,6 +17,8 @@ public sealed class SettingSet(IEnumerable<KeyValuePair<string, string>> setting
     public const string ExternalIngress = "externalIngress";
     public const string AdminUser = "adminUser";
     public const string PrivateEndpoints = "privateEndpoints";
+    public const string Zones = "zones";
+    public const string ZoneRedundant = "zoneRedundant";
 
     public static SettingSet Create(IEnumerable<KeyValuePair<string, string>> entries) => new(entries);
 
@@ -58,6 +60,18 @@ public sealed class SettingSet(IEnumerable<KeyValuePair<string, string>> setting
                 Add(PrivateEndpoints, approved.ToString(System.Globalization.CultureInfo.InvariantCulture));
         }
 
+        // Availability zones the resource is placed in, and the services' own zone redundancy switches.
+        if (Value(resource, "zones") is { ValueKind: JsonValueKind.Array } zones)
+            Add(Zones, string.Join(',', zones.EnumerateArray().Where(zone => zone.ValueKind == JsonValueKind.String)
+                .Select(zone => zone.GetString()!.Trim()).Where(zone => zone.Length > 0).Distinct().Order(StringComparer.Ordinal)));
+        Add(ZoneRedundant, Flag(properties, "zoneRedundant"));
+        Add(ZoneRedundant, Flag(properties, "isZoneRedundant"));
+        // Cosmos DB sets zone redundancy per region. The write region, with failover priority 0, decides.
+        if (Value(properties, "locations") is { ValueKind: JsonValueKind.Array } locations)
+            Add(ZoneRedundant, locations.EnumerateArray().Where(location => location.ValueKind == JsonValueKind.Object)
+                .OrderBy(location => Value(location, "failoverPriority") is { ValueKind: JsonValueKind.Number } priority ? priority.GetInt32() : int.MaxValue)
+                .Select(location => Flag(location, "isZoneRedundant")).FirstOrDefault());
+
         return settings.Count == 0 ? null : new SettingSet(settings);
     }
 
@@ -85,6 +99,9 @@ public sealed record SecurityFinding(string ResourceId, FindingSeverity Severity
 // security. Exposure is reported only from explicit evidence: a missing setting leaves a resource Unknown.
 public sealed class SecurityReview
 {
+    // Exposure findings. The exposure itself already describes them when captures are compared.
+    public const string Reachable = "Reachable from the internet";
+    public const string EntryPoint = "Internet entry point";
     private static readonly StringComparer Ids = StringComparer.OrdinalIgnoreCase;
     private static readonly HashSet<string> PrivilegedRoles = new(StringComparer.OrdinalIgnoreCase)
     {
@@ -147,7 +164,7 @@ public sealed class SecurityReview
                 continue;
             var entryPoint = EntryPoints.Contains(byId[id].Type);
             findings.Add(new SecurityFinding(id, entryPoint ? FindingSeverity.Low : FindingSeverity.Medium,
-                entryPoint ? "Internet entry point" : "Reachable from the internet", reason));
+                entryPoint ? EntryPoint : Reachable, reason));
         }
 
         foreach (var resource in byId.Values)

@@ -11,8 +11,6 @@ internal sealed record DriftLink(Connection Documented, Connection? Azure);
 internal sealed class DriftReport
 {
     private static readonly StringComparer Ids = StringComparer.OrdinalIgnoreCase;
-    private static readonly string[] Plumbing =
-        ["Microsoft.Authorization/", "Microsoft.Insights/diagnosticSettings", "Microsoft.Network/networkWatchers", "Microsoft.Consumption/"];
 
     private DriftReport(bool analysed, DriftLink[] confirmed, DriftLink[] unconfirmed, int outsideAzure, Connection[] undocumentedFlows,
         Connection[] undocumentedDependencies, TopologyResource[] unmentioned, int considered, DocumentReference[] missing)
@@ -94,7 +92,7 @@ internal sealed class DriftReport
             .OrderBy(link => index.Name(link.From), Ids).ThenBy(link => index.Name(link.To), Ids).ToArray();
 
         var candidates = (index.Snapshot?.Resources ?? []).Where(resource => !resource.External && resource.ParentId is null &&
-                resource.Group.Length > 0 && !Plumbing.Any(prefix => resource.Type.StartsWith(prefix, StringComparison.OrdinalIgnoreCase)))
+                resource.Group.Length > 0 && !ResourceTypes.IsGovernance(resource.Type))
             .ToArray();
         var documentedIds = documentation.Resources.Select(entry => entry.Resource.Id).ToHashSet(Ids);
         var unmentioned = candidates.Where(resource => !index.State.Terms.Mentions(resource.Name) &&

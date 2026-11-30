@@ -11,6 +11,8 @@
       "rows": [
         [41.2, "/subscriptions/11111111-1111-4111-8111-111111111111/resourcegroups/rg-northstar-commerce/providers/microsoft.web/sites/order-routing-api", "EUR"],
         [120.5, "/subscriptions/11111111-1111-4111-8111-111111111111/resourcegroups/rg-northstar-commerce/providers/microsoft.web/serverfarms/asp-northstar-commerce", "EUR"],
+        [54.6, "/subscriptions/11111111-1111-4111-8111-111111111111/resourcegroups/rg-northstar-commerce/providers/microsoft.web/serverfarms/asp-northstar-legacy", "EUR"],
+        [6.2, "/subscriptions/11111111-1111-4111-8111-111111111111/resourcegroups/rg-northstar-commerce/providers/microsoft.compute/disks/disk-legacy-batch-os", "EUR"],
         [33.6, "/subscriptions/11111111-1111-4111-8111-111111111111/resourcegroups/rg-northstar-commerce/providers/microsoft.app/containerapps/fulfillment-worker", "EUR"],
         [310, "/subscriptions/11111111-1111-4111-8111-111111111111/resourcegroups/rg-northstar-data/providers/microsoft.sql/servers/sql-northstar-fulfillment", "EUR"],
         [0.5, "", "EUR"]

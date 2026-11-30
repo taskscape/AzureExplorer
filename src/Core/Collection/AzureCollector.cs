@@ -17,6 +17,8 @@ public sealed record CollectorOptions
     // Reads actual cost per resource from Cost Management. The identity needs Cost Management Reader.
     public bool Costs { get; init; }
     public int CostDays { get; init; } = 30;
+    // Days of Resource Graph change history to keep, up to 14. 0 skips it, because it names who made each change.
+    public int ChangeDays { get; init; }
 }
 
 public sealed class AzureCollector(ReadAzureCli read, int parallelism, CollectorOptions? options = null)
@@ -25,7 +27,18 @@ public sealed class AzureCollector(ReadAzureCli read, int parallelism, Collector
 
     public const string ResourceGraphPath = "/providers/Microsoft.ResourceGraph/resources?api-version=2024-04-01";
     public const string ResourceGraphQuery =
-        "resources | project id, name, type, location, kind, sku, identity, managedBy, tags, properties | order by id asc";
+        "resources | project id, name, type, location, kind, sku, identity, managedBy, tags, properties, zones | order by id asc";
+    public const string DefenderQuery =
+        "securityresources | where type =~ 'microsoft.security/assessments' | where tostring(properties.status.code) =~ 'Unhealthy' " +
+        "| project id, resourceId = tostring(properties.resourceDetails.Id), title = tostring(properties.displayName), " +
+        "severity = tostring(properties.metadata.severity) | order by id asc";
+    public const string AdvisorQuery =
+        "advisorresources | where type =~ 'microsoft.advisor/recommendations' | project id, resourceId = tostring(properties.resourceMetadata.resourceId), " +
+        "category = tostring(properties.category), impact = tostring(properties.impact), problem = tostring(properties.shortDescription.problem), " +
+        "solution = tostring(properties.shortDescription.solution), annualSavings = todouble(properties.extendedProperties.annualSavingsAmount), " +
+        "savings = todouble(properties.extendedProperties.savingsAmount), currency = tostring(properties.extendedProperties.savingsCurrency) | order by id asc";
+    public const int MaximumChangeDays = 14;
+    private const int MaximumChangeRecords = 5000;
     public const string ResourceGroupQuery =
         "resourcecontainers | where type =~ 'microsoft.resources/subscriptions/resourcegroups' | project id, name, location, tags | order by id asc";
     public const string SubscriptionQuery =
@@ -71,6 +84,14 @@ public sealed class AzureCollector(ReadAzureCli read, int parallelism, Collector
 
     private readonly CollectorOptions settings = options ?? new CollectorOptions();
 
+    // Only the names of changed properties are kept, never their values.
+    public static string ChangeQuery(int days) =>
+        "resourcechanges | extend changedAt = todatetime(properties.changeAttributes.timestamp) " +
+        $"| where changedAt > ago({Math.Clamp(days, 1, MaximumChangeDays)}d) | project id, resourceId = tostring(properties.targetResourceId), changedAt, " +
+        "changeType = tostring(properties.changeType), changedBy = tostring(properties.changeAttributes.changedBy), " +
+        "changedByType = tostring(properties.changeAttributes.changedByType), clientType = tostring(properties.changeAttributes.clientType), " +
+        $"operation = tostring(properties.changeAttributes.operation), changes = properties.changes | order by changedAt desc, id asc | limit {MaximumChangeRecords}";
+
     public async Task<AzureSnapshot> CollectAsync(CancellationToken cancellationToken)
     {
         var accounts = await read(cancellationToken, "account", "list");
@@ -83,6 +104,8 @@ public sealed class AzureCollector(ReadAzureCli read, int parallelism, Collector
 
         var groupsTask = ReadGroupsAsync(subscriptions, cancellationToken);
         var inventoryTask = ReadInventoryAsync(subscriptions, notices, cancellationToken);
+        var recommendationsTask = ReadRecommendationsAsync(subscriptions, notices, cancellationToken);
+        var changesTask = settings.ChangeDays > 0 ? ReadChangeLogAsync(subscriptions, notices, cancellationToken) : Task.FromResult<ChangeLog?>(null);
         await Task.WhenAll(groupsTask, inventoryTask);
 
         var groups = (await groupsTask).OrderBy(group => group.Name, Ids).ThenBy(group => group.SubscriptionId, Ids).ToArray();
@@ -211,8 +234,112 @@ public sealed class AzureCollector(ReadAzureCli read, int parallelism, Collector
         }
 
         var costs = settings.Costs ? await ReadCostsAsync(subscriptions, multiple, notices, options) : null;
-        return Project(subscriptions, groups, details.Values, assignments, roleNames, notices, costs);
+        return Project(subscriptions, groups, details.Values, assignments, roleNames, notices, costs,
+            await recommendationsTask, await changesTask);
     }
+
+    private string? ManagementGroupScope => string.IsNullOrWhiteSpace(settings.ManagementGroup) ? null : settings.ManagementGroup.Trim();
+
+    // Resource Graph rows for the captured subscriptions. A management group scope can return others.
+    private async Task<IEnumerable<JsonElement>> ReadCapturedRowsAsync(string query, SubscriptionInfo[] subscriptions,
+        CancellationToken cancellationToken)
+    {
+        var rows = await ReadResourceGraphAsync(query, subscriptions, subscriptions[0].Id, ManagementGroupScope, cancellationToken);
+        return rows.Where(row => subscriptions.Any(subscription =>
+            Ids.Equals(subscription.Id, ArmScope.SubscriptionOf(GetString(row, "resourceId")))));
+    }
+
+    // Unhealthy Defender for Cloud assessments and Advisor recommendations. Each source that cannot be read adds a
+    // notice. Null means neither could be read.
+    private async Task<AzureRecommendation[]?> ReadRecommendationsAsync(SubscriptionInfo[] subscriptions, ConcurrentBag<string> notices,
+        CancellationToken cancellationToken)
+    {
+        var found = new List<AzureRecommendation>();
+        var read = 0;
+        try
+        {
+            foreach (var row in await ReadCapturedRowsAsync(DefenderQuery, subscriptions, cancellationToken))
+            {
+                if (GetString(row, "title") is { Length: > 0 } title)
+                    found.Add(new AzureRecommendation(GetString(row, "resourceId"), RecommendationSource.Defender, "Security",
+                        Severity(GetString(row, "severity")), title));
+            }
+            read++;
+        }
+        catch (Exception error) when (error is InvalidOperationException or JsonException)
+        {
+            notices.Add("Microsoft Defender for Cloud recommendations unavailable.");
+        }
+
+        try
+        {
+            foreach (var row in await ReadCapturedRowsAsync(AdvisorQuery, subscriptions, cancellationToken))
+            {
+                var problem = GetString(row, "problem");
+                var solution = GetString(row, "solution");
+                if (problem.Length == 0 && solution.Length == 0)
+                    continue;
+                var annual = Number(row, "annualSavings");
+                var savings = annual ?? Number(row, "savings");
+                found.Add(new AzureRecommendation(GetString(row, "resourceId"), RecommendationSource.Advisor,
+                    GetString(row, "category") is { Length: > 0 } category ? category : "Other", Severity(GetString(row, "impact")),
+                    problem.Length > 0 ? problem : solution, solution.Length > 0 && !solution.Equals(problem, StringComparison.Ordinal) ? solution : null,
+                    savings is > 0 ? Math.Round(savings.Value, 2) : null,
+                    savings is > 0 && GetString(row, "currency") is { Length: > 0 } currency ? currency : null,
+                    savings is > 0 && annual is not null));
+            }
+            read++;
+        }
+        catch (Exception error) when (error is InvalidOperationException or JsonException)
+        {
+            notices.Add("Azure Advisor recommendations unavailable.");
+        }
+
+        return read == 0 ? null : found.Where(item => ArmScope.SubscriptionOf(item.ResourceId).Length > 0)
+            .DistinctBy(item => (item.ResourceId.ToUpperInvariant(), item.Source, item.Title)).ToArray();
+
+        static FindingSeverity Severity(string value) => value.ToLowerInvariant() switch
+        {
+            "high" => FindingSeverity.High,
+            "medium" => FindingSeverity.Medium,
+            _ => FindingSeverity.Low
+        };
+    }
+
+    // Who changed which resource during the requested days, from Resource Graph change history.
+    private async Task<ChangeLog?> ReadChangeLogAsync(SubscriptionInfo[] subscriptions, ConcurrentBag<string> notices,
+        CancellationToken cancellationToken)
+    {
+        var from = DateTimeOffset.UtcNow.AddDays(-Math.Clamp(settings.ChangeDays, 1, MaximumChangeDays));
+        try
+        {
+            var records = new List<ResourceChangeRecord>();
+            foreach (var row in await ReadCapturedRowsAsync(ChangeQuery(settings.ChangeDays), subscriptions, cancellationToken))
+            {
+                if (!ArmId.TryParse(GetString(row, "resourceId"), out _) ||
+                    !DateTimeOffset.TryParse(GetString(row, "changedAt"), System.Globalization.CultureInfo.InvariantCulture,
+                        System.Globalization.DateTimeStyles.AssumeUniversal, out var changedAt) || changedAt < from)
+                    continue;
+                var properties = Value(row, "changes") is { ValueKind: JsonValueKind.Object } changes
+                    ? changes.EnumerateObject().Select(property => property.Name).Order(StringComparer.Ordinal).Take(20).ToArray() : [];
+                records.Add(new ResourceChangeRecord(GetString(row, "resourceId"), changedAt.ToUniversalTime(),
+                    GetString(row, "changeType") is { Length: > 0 } type ? type : "Update",
+                    Blank(GetString(row, "changedBy")), Blank(GetString(row, "changedByType")), Blank(GetString(row, "clientType")),
+                    Blank(GetString(row, "operation")), properties));
+            }
+            return new ChangeLog(from, records.OrderByDescending(record => record.ChangedAt).ThenBy(record => record.ResourceId, Ids).ToArray());
+        }
+        catch (Exception error) when (error is InvalidOperationException or JsonException)
+        {
+            notices.Add("Azure change history unavailable. Changes are not attributed.");
+            return null;
+        }
+
+        static string? Blank(string value) => value.Length == 0 ? null : value;
+    }
+
+    private static decimal? Number(JsonElement item, string property) =>
+        Value(item, property) is { ValueKind: JsonValueKind.Number } value && value.TryGetDecimal(out var number) ? number : null;
 
     private async Task<SubscriptionInfo[]> SelectManagementGroupAsync(JsonElement accounts, string managementGroup,
         CancellationToken cancellationToken)
@@ -497,7 +624,7 @@ public sealed class AzureCollector(ReadAzureCli read, int parallelism, Collector
 
     private AzureSnapshot Project(SubscriptionInfo[] subscriptions, ResourceGroup[] groups, IEnumerable<JsonElement> details,
         IEnumerable<JsonElement> assignments, IReadOnlyDictionary<string, string> roleNames, IEnumerable<string> notices,
-        CostSummary? costs)
+        CostSummary? costs, AzureRecommendation[]? recommendations, ChangeLog? changeLog)
     {
         var resources = new Dictionary<string, TopologyResource>(Ids);
         var connections = new List<Connection>();
@@ -526,14 +653,17 @@ public sealed class AzureCollector(ReadAzureCli read, int parallelism, Collector
             .GroupBy(c => (From: c.From.ToUpperInvariant(), To: c.To.ToUpperInvariant(), c.Kind, c.Channel, c.Evidence))
             .Select(group => group.First()).OrderBy(c => c.From, Ids).ThenBy(c => c.To, Ids)
             .ThenBy(c => c.Evidence, StringComparer.Ordinal).ToArray();
+        // Cost Management, Defender, Advisor and change history can report lower-case IDs. Captured resources keep their ARM casing.
+        string Cased(string id) => resources.TryGetValue(id, out var owner) ? owner.Id : id;
         return new AzureSnapshot(AzureSnapshot.CurrentVersion, DateTimeOffset.UtcNow, subscriptions, groups,
             resources.Values.OrderBy(r => r.Id, Ids).ToArray(), projected,
             notices.Distinct().Order(StringComparer.Ordinal).ToArray(),
-            // Cost Management reports lower-case IDs. Captured resources keep their ARM casing.
-            costs is null ? null : costs with
+            costs is null ? null : costs with { Resources = costs.Resources.Select(cost => cost with { ResourceId = Cased(cost.ResourceId) }).ToArray() },
+            recommendations?.Select(item => item with { ResourceId = Cased(item.ResourceId) })
+                .OrderBy(item => item.Severity).ThenBy(item => item.ResourceId, Ids).ThenBy(item => item.Title, StringComparer.Ordinal).ToArray(),
+            changeLog is null ? null : changeLog with
             {
-                Resources = costs.Resources.Select(cost => resources.TryGetValue(cost.ResourceId, out var owner) ? cost with { ResourceId = owner.Id } : cost)
-                    .ToArray()
+                Records = changeLog.Records.Select(record => record with { ResourceId = Cased(record.ResourceId) }).ToArray()
             });
     }
 

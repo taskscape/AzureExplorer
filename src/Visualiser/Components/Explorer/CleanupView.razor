@@ -1,0 +1,95 @@
+@* Resources nothing uses, empty resource groups and Advisor cost recommendations. *@
+<div class="changes cleanup-view">
+    @if (Index.Snapshot is not { } snapshot)
+    {
+        <div class="empty-map"><Icon Name="trash" Size="28" /><h2>Waiting for the first snapshot</h2></div>
+    }
+    else
+    {
+        var unused = Index.Unused.OrderByDescending(entry => Index.CostAmount(entry.ResourceId))
+            .ThenBy(entry => entry.Title, StringComparer.Ordinal).ThenBy(entry => Index.Name(entry.ResourceId), StringComparer.OrdinalIgnoreCase).ToArray();
+        var empty = Index.EmptyGroups;
+        var costs = Index.Recommendations.Where(item => item.Category == "Cost").OrderByDescending(item => item.Savings ?? 0).ToArray();
+        var wasted = TopologyIndex.FormatCost(unused.SelectMany(entry => Index.Costs?.Resources.Where(cost => Same(cost.ResourceId, entry.ResourceId) ||
+                cost.ResourceId.StartsWith(entry.ResourceId + "/", StringComparison.OrdinalIgnoreCase)) ?? [])
+            .GroupBy(cost => cost.Currency).ToDictionary(group => group.Key, group => group.Sum(cost => cost.Amount)));
+        <div class="change-summary" aria-label="Cleanup summary">
+            <span class="chip changed">@unused.Length unused @(unused.Length == 1 ? "resource" : "resources")</span>
+            <span class="chip">@empty.Length empty resource @(empty.Length == 1 ? "group" : "groups")</span>
+            @if (wasted is not null && Index.Costs is { } period)
+            {
+                <span class="chip removed">@wasted spent on them in @(period.To.DayNumber - period.From.DayNumber + 1) days</span>
+            }
+            @if (costs.Length > 0)
+            {
+                <span class="chip added">@costs.Length Advisor cost @(costs.Length == 1 ? "recommendation" : "recommendations")</span>
+            }
+        </div>
+        <p class="inspector-hint">A resource counts as unused when no captured Azure relationship connects it to anything that would use it, such as a virtual machine for a disk or an app for an App Service plan. A capture with incomplete collections can make a used resource look unused, so check each one before deleting it.</p>
+
+        <h3 class="changes-heading">Resources nothing uses</h3>
+        @if (unused.Length == 0)
+        {
+            <p class="inspector-hint">Every disk, App Service plan, Container Apps environment, public IP address, network interface, network security group and route table is in use.</p>
+        }
+        else
+        {
+            <table class="inventory-table changes-table" aria-label="Unused resources">
+                <thead><tr><th>Resource</th><th>Why</th>@if (Index.Costs is not null) { <th>Cost</th> }<th>Resource group</th></tr></thead>
+                <tbody>
+                @foreach (var entry in unused)
+                {
+                    var resource = Index.Find(entry.ResourceId)!;
+                    <tr @key="entry.ResourceId">
+                        <td><button @onclick="() => Navigator.OpenResource(resource.Id)"><Icon Name="@ResourceIcon.For(resource.Type)" /> @resource.Name</button></td>
+                        <td><strong>@entry.Title</strong><div class="tag-cell">@entry.Detail</div></td>
+                        @if (Index.Costs is not null) { <td class="number">@Index.TotalCost(resource.Id)</td> }
+                        <td>@Index.GroupTitle(Index.GroupKey(resource))</td>
+                    </tr>
+                }
+                </tbody>
+            </table>
+        }
+
+        @if (empty.Length > 0)
+        {
+            <h3 class="changes-heading">Empty resource groups</h3>
+            <table class="inventory-table changes-table" aria-label="Empty resource groups">
+                <tbody>
+                @foreach (var group in empty)
+                {
+                    <tr @key="group.Key">
+                        <td>@group.Name</td>
+                        <td>@group.Location</td>
+                        @if (Index.MultipleSubscriptions) { <td>@Index.SubscriptionName(group.SubscriptionId)</td> }
+                        <td>@if (Index.PortalLink(group.Key) is { } portal) { <a href="@portal" target="_blank" rel="noopener noreferrer">Open in Azure portal</a> }</td>
+                    </tr>
+                }
+                </tbody>
+            </table>
+        }
+
+        <h3 class="changes-heading">Azure Advisor cost recommendations</h3>
+        @if (snapshot.Recommendations is null)
+        {
+            <p class="inspector-hint">This capture doesn't include Azure Advisor recommendations.</p>
+        }
+        else if (costs.Length == 0)
+        {
+            <p class="inspector-hint">Azure Advisor has no cost recommendations for the captured subscriptions.</p>
+        }
+        else
+        {
+            <RecommendationTable Items="costs" Label="Cost recommendations" />
+        }
+    }
+</div>
+
+@code {
+    [CascadingParameter] private ExplorerModel Model { get; set; } = null!;
+    [CascadingParameter] private ExplorerNavigator Navigator { get; set; } = null!;
+
+    private TopologyIndex Index => Model.Index;
+
+    private static bool Same(string left, string right) => StringComparer.OrdinalIgnoreCase.Equals(left, right);
+}

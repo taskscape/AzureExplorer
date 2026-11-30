@@ -38,13 +38,13 @@
                     @switch (selected.Mark)
                     {
                         case NodeMark.Added:
-                            <dt>Change</dt><dd>Added since the compared capture</dd>
+                            <dt>Change</dt><dd>Added since the compared capture@By(resource.Id)</dd>
                             break;
                         case NodeMark.Changed:
-                            <dt>Change</dt><dd>@ChangeText(resource.Id)</dd>
+                            <dt>Change</dt><dd>@ChangeText(resource.Id)@By(resource.Id)</dd>
                             break;
                         case NodeMark.Removed:
-                            <dt>Change</dt><dd>Removed since the compared capture</dd>
+                            <dt>Change</dt><dd>Removed since the compared capture@By(resource.Id)</dd>
                             break;
                     }
                 </dl>
@@ -73,6 +73,26 @@
                             <p class="finding"><span class="severity @finding.Severity.ToString().ToLowerInvariant()">@finding.Severity</span> @finding.Title. @finding.Detail</p>
                         }
                     </div>
+                    var (level, reason) = Index.ResilienceOf(resource);
+                    <div class="security-facts" aria-label="Resilience">
+                        <div class="evidence-caption">Zone resilience</div>
+                        <p><span class="resilience @ResilienceView.Css(level)">@Labels.Resilience(level)</span> @reason.</p>
+                        <p>@DependentsText(resource.Id)</p>
+                        @foreach (var entry in Index.UnusedFor(resource.Id))
+                        {
+                            <p class="finding"><span class="severity medium">Unused</span> @entry.Title. @entry.Detail</p>
+                        }
+                    </div>
+                    @if (Index.RecommendationsFor(resource.Id).ToArray() is { Length: > 0 } recommendations)
+                    {
+                        <div class="security-facts" aria-label="Azure recommendations">
+                            <div class="evidence-caption">Azure recommendations</div>
+                            @foreach (var item in recommendations)
+                            {
+                                <p class="finding"><span class="severity @item.Severity.ToString().ToLowerInvariant()">@item.Severity</span> @item.Title.@(item.Action is { } action ? $" {action}." : "") <span class="fact-note">@Labels.Category(item.Category) · @(Labels.Savings(item) ?? Labels.Source(item.Source))</span></p>
+                            }
+                        </div>
+                    }
                 }
             }
             @if (Index.NodeEvidence(selected) is { } evidence)
@@ -200,6 +220,18 @@
 
     private string ChangeText(string id) => Index.Diff?.Changed.FirstOrDefault(change => Same(change.After.Id, id)) is { } change
         ? Labels.ChangeText(change) : "Changed since the compared capture";
+
+    // Who made the change, when the capture includes Azure change history.
+    private string By(string id) => Labels.Actors(Index.ChangesSinceBaseline(id)) is { Length: > 0 } actors ? $" · by {actors}" : "";
+
+    private string DependentsText(string id)
+    {
+        var count = Index.Dependents(id);
+        var root = Index.RootOf(id);
+        var through = Same(root, id) ? "" : $" through {Index.Name(root)}";
+        return count == 0 ? $"Nothing depends on it or receives its data{through}."
+            : $"{count} {(count == 1 ? "resource depends" : "resources depend")} on it or receive its data{through}.";
+    }
 
     private static string TraceHint(TraceMode mode) => mode switch
     {

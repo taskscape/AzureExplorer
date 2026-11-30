@@ -17,10 +17,10 @@ public sealed class CollectorTests
             "77777777-7777-4777-8777-777777777777"), Assert.Single(snapshot.Subscriptions));
         Assert.Equal(7, snapshot.Groups.Length);
         Assert.Contains(snapshot.Groups, group => group.Name == "rg-northstar-future");
-        Assert.Equal(58, snapshot.Resources.Length);
+        Assert.Equal(60, snapshot.Resources.Length);
         Assert.Equal(26, snapshot.Connections.Length);
         Assert.Equal(4, snapshot.Resources.Count(resource => resource.External));
-        Assert.Equal(58, snapshot.Resources.Select(resource => resource.Id).Distinct(StringComparer.OrdinalIgnoreCase).Count());
+        Assert.Equal(60, snapshot.Resources.Select(resource => resource.Id).Distinct(StringComparer.OrdinalIgnoreCase).Count());
         Assert.DoesNotContain(snapshot.Resources, resource => resource.Name == "ignored-settings-vault" ||
             resource.Id.Contains("33333333-3333-4333-8333-333333333333", StringComparison.Ordinal));
 
@@ -154,7 +154,7 @@ public sealed class CollectorTests
         var expected = await new AzureCliReplay().CaptureAsync(CancellationToken.None);
 
         Assert.Contains("Azure Resource Graph unavailable. Resource details were read individually.", snapshot.Notices);
-        Assert.Equal(20, replay.Requests.Count(request => request.StartsWith("resource show ", StringComparison.Ordinal)));
+        Assert.Equal(22, replay.Requests.Count(request => request.StartsWith("resource show ", StringComparison.Ordinal)));
         Assert.Equal(expected.Resources, snapshot.Resources);
         Assert.Equal(expected.Connections, snapshot.Connections);
     }
@@ -203,8 +203,8 @@ public sealed class CollectorTests
         Assert.False(transit.External);
         Assert.Equal("environment=shared", transit.Tags?.ToString());
         Assert.Contains(snapshot.Connections, link => link.To == transit.Id && link.Channel == "VNet peering");
-        // Three inventory pages and one page of resource groups for both subscriptions.
-        Assert.Equal(4, replay.Requests.Count(request => request.StartsWith("rest --method post ", StringComparison.Ordinal)));
+        // Three inventory pages, one page of resource groups, and one each of Defender and Advisor recommendations for both subscriptions.
+        Assert.Equal(6, replay.Requests.Count(request => request.StartsWith("rest --method post ", StringComparison.Ordinal)));
         Assert.DoesNotContain(replay.Requests, request => request.StartsWith("group list ", StringComparison.Ordinal));
         Assert.DoesNotContain(snapshot.Notices, notice => notice.Contains("Shared Network", StringComparison.Ordinal));
     }

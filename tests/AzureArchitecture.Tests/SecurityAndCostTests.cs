@@ -17,7 +17,9 @@ public sealed class SecurityAndCostTests
         Assert.Equal("externalIngress=false", Find(snapshot, "fulfillment-worker").Settings?.ToString());
         Assert.Equal("localAuthentication=Enabled, minimumTlsVersion=1.0, publicNetworkAccess=Enabled",
             Find(snapshot, "eh-northstar-telemetry").Settings?.ToString());
-        Assert.Null(Find(snapshot, "asp-northstar-commerce").Settings);
+        Assert.Equal("zoneRedundant=false", Find(snapshot, "asp-northstar-commerce").Settings?.ToString());
+        Assert.Equal("publicNetworkAccess=Disabled, zoneRedundant=true", Find(snapshot, "sb-northstar-orders").Settings?.ToString());
+        Assert.Equal("zones=1", Find(snapshot, "disk-legacy-batch-os").Settings?.ToString());
         Assert.DoesNotContain(snapshot.Resources, resource => resource.Settings?.ToString().Contains("TEST_IGNORED") == true);
     }
 
@@ -66,8 +68,8 @@ public sealed class SecurityAndCostTests
         Assert.Equal(new ResourceCost(Find(snapshot, "order-routing-api").Id, 43.25m, "EUR"),
             Assert.Single(costs.Resources, cost => cost.ResourceId.EndsWith("/order-routing-api", StringComparison.Ordinal)));
         Assert.Contains(costs.Resources, cost => cost.ResourceId.EndsWith("/sites/retired-api", StringComparison.Ordinal) && cost.Amount == 1.1m);
-        Assert.Equal(7, costs.Resources.Length);
-        Assert.Equal(522.4m, costs.Resources.Sum(cost => cost.Amount));
+        Assert.Equal(9, costs.Resources.Length);
+        Assert.Equal(583.2m, costs.Resources.Sum(cost => cost.Amount));
         Assert.Contains(replay.Requests, request => request.Contains("$skiptoken=cost-two", StringComparison.Ordinal));
         Assert.True(snapshot.IsValid());
         Assert.Null((await new AzureCliReplay().CaptureAsync(CancellationToken.None)).Costs);
@@ -80,7 +82,7 @@ public sealed class SecurityAndCostTests
 
         Assert.Empty(snapshot.Costs!.Resources);
         Assert.Contains("Cost data unavailable. Cost Management Reader access is required.", snapshot.Notices);
-        Assert.Equal(58, snapshot.Resources.Length);
+        Assert.Equal(60, snapshot.Resources.Length);
     }
 
     [Fact]
@@ -137,6 +139,7 @@ public sealed class TransportTests
         Assert.Equal(expected.Connections, snapshot.Connections);
         Assert.Equal(expected.Notices, snapshot.Notices);
         Assert.Equal(expected.Costs!.Resources, snapshot.Costs!.Resources);
+        Assert.Equal(expected.Recommendations, snapshot.Recommendations);
         Assert.Equal(["account list", "cloud show",
             "account get-access-token --resource https://management.core.windows.net/ --tenant 77777777-7777-4777-8777-777777777777"],
             http.CliRequests);

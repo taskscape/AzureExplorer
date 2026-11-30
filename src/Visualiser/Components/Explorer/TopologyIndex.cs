@@ -27,6 +27,14 @@ internal sealed class TopologyIndex
     private readonly Dictionary<string, Dictionary<string, decimal>> groupCosts = new(Ids);
     private readonly Dictionary<string, Dictionary<string, decimal>> totalCosts = new(Ids);
     private DriftReport? drift;
+    private readonly Dictionary<string, int> dependents = new(Ids);
+    private TraceGraph? dependencyGraph;
+    private TopologyResource[]? atRisk;
+    private UnusedResource[]? unused;
+    private ILookup<string, UnusedResource>? unusedById;
+    private ILookup<string, AzureRecommendation>? recommendations;
+    private ILookup<string, ResourceChangeRecord>? changeRecords;
+    private SecurityChanges? securityChanges;
 
     public TopologyIndex(MapState state, bool showDocumentation, string? groupBy, AzureSnapshot? baseline)
     {
@@ -130,6 +138,64 @@ internal sealed class TopologyIndex
             cursor = parent;
         return cursor.Id;
     }
+
+    public bool IsRoot(string id) => Ids.Equals(RootOf(id), id);
+
+    public bool IsGovernance(TopologyResource resource) => ResourceTypes.IsGovernance(resource.Type);
+
+    public int GovernanceCount => Resources.Count(IsGovernance);
+
+    // How many resources are affected if this one fails or changes: everything that depends on it or receives its
+    // data, directly or through others. It is counted between whole resources on the relationships the folded
+    // resource map shows by default, without generic ARM references and governance, so a child resource reports
+    // the count of its topmost parent.
+    // Each count is traced when first asked for, so the sidebar's few lookups stay cheap on a large estate.
+    public int Dependents(string id)
+    {
+        var root = RootOf(id);
+        if (dependents.TryGetValue(root, out var known))
+            return known;
+        return dependents[root] = (dependencyGraph ??= DependencyGraph()).Distances(root, TraceMode.Impact).Count - 1;
+    }
+
+    private TraceGraph DependencyGraph()
+    {
+        bool Governed(string id) => FindAny(id) is { } resource && IsGovernance(resource);
+        return new TraceGraph(AzureLinks.Concat(DocumentLinks).Where(link => link.Kind != ConnectionKind.Reference)
+            .Select(link => (From: RootOf(link.From), To: RootOf(link.To), Flow: link.Kind == ConnectionKind.DataFlow))
+            .Where(edge => !Ids.Equals(edge.From, edge.To) && !Governed(edge.From) && !Governed(edge.To))
+            .DistinctBy(edge => (edge.From.ToUpperInvariant(), edge.To.ToUpperInvariant(), edge.Flow)));
+    }
+
+    public (ZoneResilience Level, string Reason) ResilienceOf(TopologyResource resource) => ResilienceReview.Classify(resource);
+
+    // Resources in one zone, or without zone redundancy, that other resources depend on. The most depended on come first.
+    public TopologyResource[] AtRisk => atRisk ??= (Snapshot?.Resources ?? [])
+        .Where(resource => !resource.External && ResilienceOf(resource).Level is ZoneResilience.NotZoneRedundant or ZoneResilience.SingleZone &&
+            Dependents(resource.Id) > 0)
+        .OrderByDescending(resource => Dependents(resource.Id)).ThenBy(resource => resource.Name, Ids).ToArray();
+
+    public UnusedResource[] Unused => unused ??= Snapshot is { } snapshot ? UsageReview.Analyse(snapshot.Resources, snapshot.Connections) : [];
+
+    public IEnumerable<UnusedResource> UnusedFor(string id) => (unusedById ??= Unused.ToLookup(entry => entry.ResourceId, Ids))[id];
+
+    public ResourceGroup[] EmptyGroups => Snapshot is { } snapshot ? UsageReview.EmptyGroups(snapshot) : [];
+
+    // Defender for Cloud and Advisor recommendations, or none when the capture didn't include them.
+    public AzureRecommendation[] Recommendations => Snapshot?.Recommendations ?? [];
+
+    public IEnumerable<AzureRecommendation> RecommendationsFor(string id) =>
+        (recommendations ??= Recommendations.ToLookup(item => item.ResourceId, Ids))[id];
+
+    // Security findings and recommendations that appeared or were resolved since the compared capture.
+    public SecurityChanges? SecurityChanges => securityChanges ??= Baseline is { } baseline && Snapshot is { } current
+        ? Topology.SecurityChanges.Compare(baseline, current, Security) : null;
+
+    // Changes Azure recorded for a resource between the compared capture and the current one, newest first.
+    public ResourceChangeRecord[] ChangesSinceBaseline(string id) => Baseline is { } baseline && Snapshot is { ChangeLog: { } log } current
+        ? (changeRecords ??= log.Records.ToLookup(record => record.ResourceId, Ids))[id]
+            .Where(record => record.ChangedAt > baseline.CapturedAt && record.ChangedAt <= current.CapturedAt).ToArray()
+        : [];
 
     public NodeMark MarkOf(string id) => ghosts.ContainsKey(id) ? NodeMark.Removed : addedIds.Contains(id) ? NodeMark.Added
         : changedIds.Contains(id) ? NodeMark.Changed : NodeMark.None;

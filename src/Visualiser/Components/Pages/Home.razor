@@ -4,6 +4,8 @@
 @inject TopologyRefreshService TopologyService
 @inject NavigationManager Navigation
 @inject IJSRuntime Js
+@inject TopologyAccess Access
+@inject Microsoft.AspNetCore.Components.Authorization.AuthenticationStateProvider Authentication
 
 <PageTitle>Azure Topology</PageTitle>
 
@@ -17,6 +19,11 @@
         <Icon Name="groups" Size="15" /> @(State.Snapshot?.Title ?? "Azure subscription")
     </span>
     <span class="status-pill @(State.Snapshot is not null && State.SnapshotNotice is null ? "online" : "")"><i></i>@SnapshotStatus</span>
+    @if (Access.SignInRequired)
+    {
+        <span class="header-user" title="@(CanOperate ? "Signed in" : $"Signed in. Refreshing Azure and analysing documents need the {Access.OperatorRole} role.")">@TopologyAccess.DisplayName(user)</span>
+        <button type="button" class="header-signout" @onclick="SignOut">Sign out</button>
+    }
     <button type="button" class="theme-toggle">
         <span class="light-theme-action"><Icon Name="sun" /><span class="visually-hidden">Switch to light theme</span></span>
         <span class="dark-theme-action"><Icon Name="moon" /><span class="visually-hidden">Switch to dark theme</span></span>
@@ -49,13 +56,16 @@
             <div class="intro-actions">
                 @if (State.Documents.Length > 0)
                 {
-                    <button class="action-button secondary" disabled="@(Busy || !TopologyService.ApiConfigured)"
-                            title="@(TopologyService.ApiConfigured ? "Unchanged documents reuse saved results" : TopologyService.AnalysisHint)"
+                    <button class="action-button secondary" disabled="@(Busy || !TopologyService.ApiConfigured || !CanOperate)"
+                            title="@(!CanOperate ? OperatorHint : TopologyService.ApiConfigured ? "Unchanged documents reuse saved results" : TopologyService.AnalysisHint)"
                             @onclick="AnalyseDocuments">
                         <Icon Name="spark" Size="17" /> @AnalyseLabel
                     </button>
                 }
-                <button class="action-button" disabled="@Busy" @onclick="RefreshAzure">
+                <button class="action-button secondary" disabled="@(State.Snapshot is null)" title="Download a single HTML file with the overview, security, resilience, cleanup, changes and documentation drift" @onclick="DownloadReportAsync">
+                    <Icon Name="download" Size="17" /> Download report
+                </button>
+                <button class="action-button" disabled="@(Busy || !CanOperate)" title="@(CanOperate ? null : OperatorHint)" @onclick="RefreshAzure">
                     <Icon Name="refresh" Size="17" /> @RefreshLabel
                 </button>
             </div>
@@ -114,6 +124,7 @@
                         @if (Model.IsFullMap)
                         {
                             <label class="filter-toggle" title="Show child resources such as subnets, topics and databases as their own cards"><input type="checkbox" checked="@Model.Options.ShowChildren" @onchange='args => SetFlag("children", args)' /><span>Child resources</span></label>
+                            <label class="filter-toggle" title="Show role and policy assignments, budgets and diagnostic settings"><input type="checkbox" checked="@Model.ShowGovernance" @onchange='args => SetFlag("gov", args)' /><span>Governance (@Index.GovernanceCount)</span></label>
                         }
                     }
                     @if (Model.IsChart || Model.View == ExplorerView.Inventory)
@@ -172,10 +183,32 @@
                     case ExplorerView.Security:
                         <SecurityView />
                         break;
+                    case ExplorerView.Resilience:
+                        <ResilienceView />
+                        break;
+                    case ExplorerView.Cleanup:
+                        <CleanupView />
+                        break;
                     default:
-                        @if (Model.IsFullMap && Model.Folded)
+                        var hideGovernance = Model.IsFullMap && !Model.ShowGovernance && Index.GovernanceCount > 0;
+                        @if (Model.IsFullMap && Model.Folded || hideGovernance)
                         {
-                            <p class="map-hint">Child resources are shown inside their parents. Tick <strong>Child resources</strong> to show each one, or search to find one.</p>
+                            <p class="map-hint">@if (Model.Folded) { <text>Child resources are shown inside their parents. Tick <strong>Child resources</strong> to show each one, or search to find one. </text> }@if (hideGovernance) { <text>Role and policy assignments, budgets and diagnostic settings are hidden. Tick <strong>Governance</strong> to show them.</text> }</p>
+                        }
+                        @if (Model.CardLimit > 0 && Model.TotalCards > Model.CardLimit)
+                        {
+                            <p class="map-hint limit-hint" role="status">
+                                @if (Model.Limited)
+                                {
+                                    <text>Showing the @Model.Layout.Cards.Length @(Model.Trace is null ? "most connected" : "nearest") of @Model.TotalCards cards. Search, tick <strong>Public only</strong>, open a resource group or trace from a resource to narrow the chart. </text>
+                                    <button class="link-button" @onclick='() => navigator.Set("all", "true")'>Show all @Model.TotalCards</button>
+                                }
+                                else
+                                {
+                                    <text>Showing all @Model.TotalCards cards. A chart this large is slow to draw. </text>
+                                    <button class="link-button" @onclick='() => navigator.Set("all", null)'>Show the @Model.CardLimit @(Model.Trace is null ? "most connected" : "nearest")</button>
+                                }
+                            </p>
                         }
                         <MapCanvas />
                         break;
@@ -196,6 +229,8 @@
         ExplorerView.Changes => "history",
         ExplorerView.Drift => "file",
         ExplorerView.Security => "shield",
+        ExplorerView.Resilience => "zones",
+        ExplorerView.Cleanup => "trash",
         _ => "map"
     };
 
@@ -205,6 +240,8 @@
         ExplorerView.Changes => "Capture comparison",
         ExplorerView.Drift => "Documentation compared with Azure",
         ExplorerView.Security => "Exposure and settings",
+        ExplorerView.Resilience => "Zone resilience and dependents",
+        ExplorerView.Cleanup => "Unused resources and savings",
         _ => Model.Trace is { } trace ? $"{Labels.Trace(trace.Mode)} trace" : "Dependency map"
     };
 }
