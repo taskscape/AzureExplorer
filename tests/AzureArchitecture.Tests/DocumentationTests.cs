@@ -285,6 +285,87 @@ public sealed class DocumentationTests
     }
 
     [Fact]
+    public void Finds_quoted_arm_ids_in_captured_subscriptions_that_the_inventory_lacks_without_the_model()
+    {
+        const string captured = "11111111-1111-4111-8111-111111111111";
+        const string retired = $"/subscriptions/{captured}/resourceGroups/rg-old/providers/Microsoft.ServiceBus/namespaces/sb-retired";
+        const string known = $"/subscriptions/{captured}/resourceGroups/rg-orders/providers/Microsoft.Web/sites/orders-api";
+        const string upperRetired = $"/SUBSCRIPTIONS/{captured}/RESOURCEGROUPS/RG-OLD/PROVIDERS/MICROSOFT.SQL/SERVERS/SQL-RETIRED";
+        var inventory = new Dictionary<string, TopologyResource>(StringComparer.OrdinalIgnoreCase)
+        {
+            [known] = new(known, "orders-api", "Microsoft.Web/sites", "rg-orders", "westeurope", null, null, null)
+        };
+        var document = new ArchitectureDocument("legacy.md", string.Join("\r\n",
+            "# Legacy",
+            $"The old queue `{retired}` buffered order events.",
+            $"The API {known.ToUpperInvariant()} is still live.",
+            "A partner runs /subscriptions/22222222-2222-4222-8222-222222222222/resourceGroups/rg-partner/providers/Microsoft.Web/sites/partner-api.",
+            $"Portal: https://portal.azure.com/#resource{known}/overview",
+            $"Repeated: {retired}.",
+            $"Bold: **{known}**",
+            $"Shouted: {upperRetired}"));
+
+        var missing = OpenAiTopologyExtractor.QuotedMissingResources(document, inventory, [captured]);
+
+        Assert.Equal([retired, upperRetired], missing.Select(reference => reference.ArmId));
+        Assert.Equal(("sb-retired", "legacy.md"), (missing[0].Name, missing[0].Evidence.File));
+        Assert.Equal($"The old queue `{retired}` buffered order events.", missing[0].Evidence.Quote);
+    }
+
+    [Fact]
+    public async Task Ignores_a_missing_arm_id_that_the_model_returns_cut_off_at_an_excerpt_end()
+    {
+        var snapshot = await new AzureCliReplay().CaptureAsync(CancellationToken.None);
+        var known = snapshot.Resources.First(resource => !resource.External && resource.ParentId is null && resource.Group.Length > 0);
+        var truncated = known.Id[..^3];
+        using var client = new HttpClient(new EmptyExtraction(new
+        {
+            groups = Array.Empty<object>(),
+            resources = new[] { new { key = "x1", name = known.Name[..^3], type = "", group = "", armId = truncated, evidence = truncated } },
+            links = Array.Empty<object>()
+        }));
+        var extractor = new OpenAiTopologyExtractor(client, Settings()) { ReadApiKey = static () => "key" };
+
+        var result = await extractor.AnalyseAsync(new ArchitectureDocument("known.md", $"Orders live in {known.Id}."),
+            snapshot.Resources, snapshot.SubscriptionIds, CancellationToken.None);
+
+        Assert.Empty(result.MissingResources);
+    }
+
+    [Fact]
+    public async Task Reports_a_quoted_missing_arm_id_when_the_model_returns_no_resources()
+    {
+        var snapshot = await new AzureCliReplay().CaptureAsync(CancellationToken.None);
+        var retired = $"/subscriptions/{snapshot.SubscriptionIds[0]}/resourceGroups/rg-old/providers/Microsoft.Sql/servers/sql-retired";
+        using var client = new HttpClient(new EmptyExtraction());
+        var extractor = new OpenAiTopologyExtractor(client, Settings()) { ReadApiKey = static () => "key" };
+
+        var result = await extractor.AnalyseAsync(new ArchitectureDocument("retired.md", $"Orders were kept in {retired} until 2025."),
+            snapshot.Resources, snapshot.SubscriptionIds, CancellationToken.None);
+
+        Assert.Equal(retired, Assert.Single(result.MissingResources).ArmId);
+    }
+
+    // Answers every extraction request with a fixed result, empty by default.
+    private sealed class EmptyExtraction(object? extraction = null) : HttpMessageHandler
+    {
+        private readonly string text = JsonSerializer.Serialize(extraction ?? new
+        {
+            groups = Array.Empty<object>(), resources = Array.Empty<object>(), links = Array.Empty<object>()
+        });
+
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken) =>
+            Task.FromResult(new HttpResponseMessage(System.Net.HttpStatusCode.OK)
+            {
+                Content = new StringContent(JsonSerializer.Serialize(new
+                {
+                    status = "completed",
+                    output = new[] { new { type = "message", content = new[] { new { type = "output_text", text } } } }
+                }), System.Text.Encoding.UTF8, "application/json")
+            });
+    }
+
+    [Fact]
     public async Task Stamps_the_documentation_folder_so_unchanged_documents_are_not_read_again()
     {
         using var directory = new TemporaryDirectory();

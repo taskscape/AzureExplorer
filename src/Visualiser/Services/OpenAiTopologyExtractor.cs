@@ -1,5 +1,6 @@
 using System.Net.Http.Headers;
 using System.Text.Json;
+using System.Text.RegularExpressions;
 using AzureArchitecture.Topology;
 
 namespace AzureArchitecture.Visualiser.Services;
@@ -145,8 +146,38 @@ internal sealed class OpenAiTopologyExtractor(HttpClient client, IConfiguration 
                 offset--;
         }
 
-        return DocumentTopology.Merge(results);
+        // Only the whole-document scan reports missing IDs. An ID the model returns from one excerpt can be cut off at the
+        // excerpt's end, and every complete quoted ID is found by the scan anyway.
+        return DocumentTopology.Merge(results) with { Missing = QuotedMissingResources(document, knownResources, subscriptionIds) };
     }
+
+    // ARM IDs quoted for a captured subscription are found in the text itself rather than left to the model, which is told
+    // that a missing inventory match is no evidence of an external resource and so rarely returns them. The whole document
+    // is searched at once so that an ID split between two excerpts isn't reported in part.
+    internal static DocumentReference[] QuotedMissingResources(ArchitectureDocument document,
+        IReadOnlyDictionary<string, TopologyResource> knownResources, IReadOnlyCollection<string> subscriptionIds)
+    {
+        var missing = new List<DocumentReference>();
+        foreach (Match match in QuotedArmId.Matches(document.Text))
+        {
+            if (!ArmId.TryParse(match.Value.TrimEnd('.', ':'), out var quoted) ||
+                !Selected(subscriptionIds, Guid.Parse(quoted.Id.Split('/')[2])) || knownResources.ContainsKey(quoted.Id) ||
+                missing.Any(reference => reference.ArmId.Equals(quoted.Id, StringComparison.OrdinalIgnoreCase)))
+                continue;
+
+            // The quote is the line that holds the ID, or the ID alone when the line is too long to show.
+            var start = document.Text.LastIndexOf('\n', match.Index) + 1;
+            var end = document.Text.IndexOf('\n', match.Index + match.Length);
+            var line = document.Text[start..(end < 0 ? document.Text.Length : end)].Trim();
+            missing.Add(new DocumentReference(quoted.Name, quoted.Id,
+                new DocumentEvidence(document.Name, line.Length <= 700 ? line : match.Value)));
+        }
+        return missing.ToArray();
+    }
+
+    private static readonly Regex QuotedArmId = new(
+        @"/subscriptions/[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}(?:/[^\s/""'`<>()\[\]{}|,;*]+)+",
+        RegexOptions.CultureInvariant | RegexOptions.IgnoreCase);
 
     private static TopologyResource[] SelectCandidates(TopologyResource[] resources, string excerpt) =>
         resources.OrderByDescending(resource => MatchScore(resource, excerpt)).Take(180).ToArray();
