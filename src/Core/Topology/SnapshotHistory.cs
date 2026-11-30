@@ -85,7 +85,7 @@ public static partial class SnapshotHistory
             {
                 From = Lower(link.From), To = Lower(link.To), link.Kind, link.Channel, link.Source, link.Evidence, link.Document
             }).OrderBy(link => link.From, StringComparer.Ordinal).ThenBy(link => link.To, StringComparer.Ordinal)
-                .ThenBy(link => link.Kind).ThenBy(link => link.Channel, StringComparer.Ordinal)
+                .ThenBy(link => link.Kind).ThenBy(link => link.Source).ThenBy(link => link.Channel, StringComparer.Ordinal)
                 .ThenBy(link => link.Evidence, StringComparer.Ordinal).ThenBy(link => link.Document, StringComparer.Ordinal)
         };
         return Convert.ToHexString(SHA256.HashData(JsonSerializer.SerializeToUtf8Bytes(topology, AzureSnapshot.Json)))[..12]

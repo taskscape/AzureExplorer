@@ -135,6 +135,17 @@ public sealed class SnapshotHistoryTests
     }
 
     [Fact]
+    public async Task Orders_links_that_differ_only_in_source_the_same_way_in_the_topology_fingerprint()
+    {
+        var snapshot = await new AzureCliReplay().CaptureAsync(CancellationToken.None);
+        var link = snapshot.Connections[0];
+        var documented = link with { Source = EvidenceSource.Documentation };
+
+        Assert.Equal(SnapshotHistory.Fingerprint(snapshot with { Connections = [link, documented] }),
+            SnapshotHistory.Fingerprint(snapshot with { Connections = [documented, link] }));
+    }
+
+    [Fact]
     public async Task Archives_each_changed_topology_once_and_keeps_only_the_newest_captures()
     {
         using var directory = new TemporaryDirectory();
