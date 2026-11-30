@@ -27,6 +27,8 @@ public sealed record CollectorOptions
     public int TelemetryDays { get; init; }
     // The longest a capture may take, retries and waits for throttling included. Zero or less means no limit.
     public TimeSpan Timeout { get; init; } = TimeSpan.FromMinutes(30);
+    // The pause before reads that failed because of throttling, a timeout or an outage are tried once more.
+    public TimeSpan RetryPause { get; init; } = TimeSpan.FromSeconds(10);
 }
 
 public sealed class AzureCollector(ReadAzureCli read, int parallelism, CollectorOptions? options = null, ILogger? logger = null)
@@ -171,25 +173,77 @@ public sealed class AzureCollector(ReadAzureCli read, int parallelism, Collector
     }
 
     // Adds a notice for something the capture couldn't read, with Azure's reason when there is one, and logs it with
-    // the request's details.
-    private void Gap(ConcurrentBag<string> notices, string notice, Exception? error = null)
+    // the request's details. Returns the notice as added.
+    private string Gap(ConcurrentBag<string> notices, string notice, Exception? error = null)
     {
         var request = error as AzureRequestException;
         var text = request is null ? notice : notice + " " + request.Explanation;
         notices.Add(text);
         // A sign-in failure fails the whole capture, which is logged once with its reason.
         if (error is AzureSignInException)
-            return;
+            return text;
         if (request is not null)
             AzureLog.CaptureGap(logger, text, request.Message, request.RequestId, request.CorrelationId, request.Transient);
         else if (error is not null)
             AzureLog.CaptureGapWithCause(logger, text, error.Message);
         else
             AzureLog.CaptureGapWithoutCause(logger, text);
+        return text;
     }
 
     // A hint about missing access is only given when the failure wasn't throttling, a timeout or an outage.
     private static bool Transient(Exception error) => error is AzureRequestException { Transient: true };
+
+    // What one capture found it couldn't read: notices for people, gaps for comparisons, and reads to try again.
+    private sealed class Report
+    {
+        public ConcurrentBag<string> Notices { get; } = new();
+        public ConcurrentBag<CaptureGap> Gaps { get; } = new();
+        public ConcurrentBag<PendingRead> Retries { get; } = new();
+    }
+
+    // A read that failed transiently. Area describes what it would leave out if it fails again.
+    private sealed record PendingRead(string Notice, Func<string, bool, CaptureGap> Area, Func<CancellationToken, Task> Read);
+
+    // Records a part of Azure the capture couldn't read. With a retry, a transient failure is queued for one more try
+    // at the end of the capture instead.
+    private void Missed(Report report, string notice, Exception error, Func<string, bool, CaptureGap> area,
+        Func<CancellationToken, Task>? retry = null)
+    {
+        if (retry is not null && Transient(error))
+        {
+            report.Retries.Add(new PendingRead(notice, area, retry));
+            return;
+        }
+        var text = Gap(report.Notices, notice, error);
+        if (error is not AzureSignInException)
+            report.Gaps.Add(area(text, Transient(error)));
+    }
+
+    // Throttling and outages are usually over within seconds, so reads that failed that way are tried once more
+    // after a pause. A read that fails again becomes a gap.
+    private async Task RetryAsync(Report report, ParallelOptions options)
+    {
+        var pending = report.Retries.ToArray();
+        report.Retries.Clear();
+        if (pending.Length == 0)
+            return;
+        AzureLog.RetryingReads(logger, pending.Length, (long)settings.RetryPause.TotalMilliseconds);
+        if (settings.RetryPause > TimeSpan.Zero)
+            await Task.Delay(settings.RetryPause, options.CancellationToken);
+        await Parallel.ForEachAsync(pending, options, async (retry, token) =>
+        {
+            try
+            {
+                await retry.Read(token);
+                AzureLog.ReadRecovered(logger, retry.Notice);
+            }
+            catch (Exception error) when (error is InvalidOperationException or JsonException)
+            {
+                Missed(report, retry.Notice, error, retry.Area);
+            }
+        });
+    }
 
     private async Task<AzureSnapshot> CaptureAsync(CancellationToken cancellationToken)
     {
@@ -199,12 +253,13 @@ public sealed class AzureCollector(ReadAzureCli read, int parallelism, Collector
             : await SelectManagementGroupAsync(accounts, settings.ManagementGroup.Trim(), cancellationToken);
         var multiple = subscriptions.Length > 1;
         AzureLog.CaptureStarted(logger, AzureCapture.Current?.CorrelationId ?? "", subscriptions.Length);
-        var notices = new ConcurrentBag<string>();
+        var report = new Report();
+        var notices = report.Notices;
         var options = new ParallelOptions { MaxDegreeOfParallelism = parallelism, CancellationToken = cancellationToken };
 
         var groupsTask = ReadGroupsAsync(subscriptions, cancellationToken);
         var inventoryTask = ReadInventoryAsync(subscriptions, notices, cancellationToken);
-        var recommendationsTask = ReadRecommendationsAsync(subscriptions, notices, cancellationToken);
+        var recommendationsTask = ReadRecommendationsAsync(subscriptions, report, cancellationToken);
         var changesTask = settings.ChangeDays > 0 ? ReadChangeLogAsync(subscriptions, notices, cancellationToken) : Task.FromResult<ChangeLog?>(null);
         await Task.WhenAll(groupsTask, inventoryTask);
 
@@ -228,9 +283,11 @@ public sealed class AzureCollector(ReadAzureCli read, int parallelism, Collector
             }
 
             var subscription = resource.SubscriptionId;
+            async Task ShowAsync(CancellationToken readToken) =>
+                details[resource.Id] = await read(readToken, "resource", "show", "--ids", resource.Id, "--subscription", subscription);
             try
             {
-                details[resource.Id] = await read(token, "resource", "show", "--ids", resource.Id, "--subscription", subscription);
+                await ShowAsync(token);
             }
             catch (InvalidOperationException error)
             {
@@ -245,8 +302,10 @@ public sealed class AzureCollector(ReadAzureCli read, int parallelism, Collector
                         return;
                     }
                 }
+                // The listed row keeps the resource in the capture without its settings until a later read succeeds.
                 details[resource.Id] = item;
-                Gap(notices, $"Azure details unavailable for {QualifiedName(resource)} ({resource.Type}).", error);
+                Missed(report, $"Azure details unavailable for {QualifiedName(resource)} ({resource.Type}).", error,
+                    (text, transient) => CaptureGap.Details(resource.Id, text, transient), ShowAsync);
             }
         });
 
@@ -258,9 +317,9 @@ public sealed class AzureCollector(ReadAzureCli read, int parallelism, Collector
             var (subscription, collection) = entry;
             var path = $"/subscriptions/{subscription.Id}/providers/{collection.Type}";
             var prefix = path + "/";
-            try
+            async Task ListAsync(CancellationToken readToken)
             {
-                await foreach (var item in ReadCollectionAsync(path, collection.Version, subscription.Id, token, collection.Filter))
+                await foreach (var item in ReadCollectionAsync(path, collection.Version, subscription.Id, readToken, collection.Filter))
                 {
                     if (collection.Type == RoleAssignments)
                         assignments.Add(item);
@@ -270,11 +329,67 @@ public sealed class AzureCollector(ReadAzureCli read, int parallelism, Collector
                         details[resource.Id] = item;
                 }
             }
+            try
+            {
+                await ListAsync(token);
+            }
             catch (InvalidOperationException error)
             {
-                Gap(notices, $"Subscription-scope collection unavailable or incomplete for {collection.Type}{In(subscription, multiple)}.", error);
+                Missed(report, $"Subscription-scope collection unavailable or incomplete for {collection.Type}{In(subscription, multiple)}.", error,
+                    (text, transient) => CaptureGap.Collection(ArmScope.SubscriptionKey(subscription.Id), collection.Type, text, transient), ListAsync);
             }
         });
+
+        var expanded = new HashSet<string>(Ids);
+        async Task ExpandAsync(bool final)
+        {
+            while (true)
+            {
+                var pending = details.Values.Select(item => TryResource(item, TagFilter.None, out var resource) ? resource : null)
+                    .OfType<TopologyResource>().Where(r => ChildCollections.ContainsKey(r.Type) && expanded.Add(r.Id)).ToArray();
+                if (pending.Length == 0)
+                    break;
+
+                await Parallel.ForEachAsync(pending, options, async (parent, token) =>
+                {
+                    foreach (var collection in ChildCollections[parent.Type].Where(child => SupportsChildCollection(parent.Type, parent.Kind, child)))
+                    {
+                        async Task ListChildrenAsync(CancellationToken readToken)
+                        {
+                            var provider = parent.Type.Split('/')[0];
+                            string version;
+                            if (parent.Type.Equals("Microsoft.CognitiveServices/accounts", StringComparison.OrdinalIgnoreCase))
+                            {
+                                // Foundry's deployments List operation is not always advertised by provider metadata.
+                                version = "2025-06-01";
+                            }
+                            else
+                            {
+                                var apiVersions = await ProviderVersionsAsync(versions, provider, parent.SubscriptionId, cancellationToken);
+                                if (!TryFindApiVersion(apiVersions, parent.Type[(provider.Length + 1)..] + "/" + collection, out version))
+                                    throw new InvalidOperationException("No ARM API version available.");
+                            }
+
+                            await ReadChildrenAsync(parent, collection, version, details, readToken);
+                        }
+                        try
+                        {
+                            await ListChildrenAsync(token);
+                        }
+                        catch (Exception error) when (error is InvalidOperationException or JsonException)
+                        {
+                            Missed(report, $"Azure collection {collection} unavailable for {QualifiedName(parent)} ({parent.Type}).", error,
+                                (text, transient) => CaptureGap.Collection(parent.Id, parent.Type + "/" + collection, text, transient),
+                                final ? null : ListChildrenAsync);
+                        }
+                    }
+                });
+            }
+        }
+        await ExpandAsync(final: false);
+        await RetryAsync(report, options);
+        // Resources read on the second try can have child collections of their own.
+        await ExpandAsync(final: true);
 
         var roleNames = new ConcurrentDictionary<string, string>(Ids);
         if (!assignments.IsEmpty)
@@ -289,54 +404,34 @@ public sealed class AzureCollector(ReadAzureCli read, int parallelism, Collector
                 }
                 catch (InvalidOperationException error)
                 {
-                    Gap(notices, $"Role definitions unavailable{In(subscription, multiple)}. Access links use a generic label.", error);
-                }
-            });
-        }
-
-        var expanded = new HashSet<string>(Ids);
-        while (true)
-        {
-            var pending = details.Values.Select(item => TryResource(item, TagFilter.None, out var resource) ? resource : null)
-                .OfType<TopologyResource>().Where(r => ChildCollections.ContainsKey(r.Type) && expanded.Add(r.Id)).ToArray();
-            if (pending.Length == 0)
-                break;
-
-            await Parallel.ForEachAsync(pending, options, async (parent, token) =>
-            {
-                foreach (var collection in ChildCollections[parent.Type].Where(child => SupportsChildCollection(parent.Type, parent.Kind, child)))
-                {
-                    try
-                    {
-                        var provider = parent.Type.Split('/')[0];
-                        string version;
-                        if (parent.Type.Equals("Microsoft.CognitiveServices/accounts", StringComparison.OrdinalIgnoreCase))
-                        {
-                            // Foundry's deployments List operation is not always advertised by provider metadata.
-                            version = "2025-06-01";
-                        }
-                        else
-                        {
-                            var apiVersions = await versions.GetOrAdd(provider, key => new Lazy<Task<Dictionary<string, string>>>(
-                                () => ReadProviderVersionsAsync(key, parent.SubscriptionId, cancellationToken))).Value;
-                            if (!TryFindApiVersion(apiVersions, parent.Type[(provider.Length + 1)..] + "/" + collection, out version))
-                                throw new InvalidOperationException("No ARM API version available.");
-                        }
-
-                        await ReadChildrenAsync(parent, collection, version, details, token);
-                    }
-                    catch (Exception error) when (error is InvalidOperationException or JsonException)
-                    {
-                        Gap(notices, $"Azure collection {collection} unavailable for {QualifiedName(parent)} ({parent.Type}).", error);
-                    }
+                    Missed(report, $"Role definitions unavailable{In(subscription, multiple)}. Access links use a generic label.", error,
+                        (text, transient) => CaptureGap.Collection(ArmScope.SubscriptionKey(subscription.Id), CaptureGap.RoleDefinitions, text, transient));
                 }
             });
         }
 
         var costs = settings.Costs ? await ReadCostsAsync(subscriptions, multiple, notices, options) : null;
         var snapshot = Project(subscriptions, groups, details.Values, assignments, roleNames, notices, costs,
-            await recommendationsTask, await changesTask);
+            await recommendationsTask, await changesTask, report.Gaps);
         return settings.TelemetryDays > 0 ? await AddObservedCallsAsync(snapshot, options) : snapshot;
+    }
+
+    // Provider API versions are read once per capture. A failed read is forgotten, so a retry reads them again.
+    private async Task<Dictionary<string, string>> ProviderVersionsAsync(
+        ConcurrentDictionary<string, Lazy<Task<Dictionary<string, string>>>> versions, string provider, string subscription,
+        CancellationToken cancellationToken)
+    {
+        var lookup = versions.GetOrAdd(provider, key => new Lazy<Task<Dictionary<string, string>>>(
+            () => ReadProviderVersionsAsync(key, subscription, cancellationToken)));
+        try
+        {
+            return await lookup.Value;
+        }
+        catch
+        {
+            versions.TryRemove(new KeyValuePair<string, Lazy<Task<Dictionary<string, string>>>>(provider, lookup));
+            throw;
+        }
     }
 
     // Reads the dependency calls that each Application Insights resource recorded in its Log Analytics workspace and
@@ -425,7 +520,7 @@ public sealed class AzureCollector(ReadAzureCli read, int parallelism, Collector
 
     // Unhealthy Defender for Cloud assessments and Advisor recommendations. Each source that cannot be read adds a
     // notice. Null means neither could be read.
-    private async Task<AzureRecommendation[]?> ReadRecommendationsAsync(SubscriptionInfo[] subscriptions, ConcurrentBag<string> notices,
+    private async Task<AzureRecommendation[]?> ReadRecommendationsAsync(SubscriptionInfo[] subscriptions, Report report,
         CancellationToken cancellationToken)
     {
         var found = new List<AzureRecommendation>();
@@ -442,7 +537,8 @@ public sealed class AzureCollector(ReadAzureCli read, int parallelism, Collector
         }
         catch (Exception error) when (error is InvalidOperationException or JsonException)
         {
-            Gap(notices, "Microsoft Defender for Cloud recommendations unavailable.", error);
+            Missed(report, "Microsoft Defender for Cloud recommendations unavailable.", error,
+                (text, transient) => CaptureGap.Recommendations(RecommendationSource.Defender, text, transient));
         }
 
         try
@@ -466,7 +562,8 @@ public sealed class AzureCollector(ReadAzureCli read, int parallelism, Collector
         }
         catch (Exception error) when (error is InvalidOperationException or JsonException)
         {
-            Gap(notices, "Azure Advisor recommendations unavailable.", error);
+            Missed(report, "Azure Advisor recommendations unavailable.", error,
+                (text, transient) => CaptureGap.Recommendations(RecommendationSource.Advisor, text, transient));
         }
 
         return read == 0 ? null : found.Where(item => ArmScope.SubscriptionOf(item.ResourceId).Length > 0)
@@ -829,7 +926,7 @@ public sealed class AzureCollector(ReadAzureCli read, int parallelism, Collector
 
     private AzureSnapshot Project(SubscriptionInfo[] subscriptions, ResourceGroup[] groups, IEnumerable<JsonElement> details,
         IEnumerable<JsonElement> assignments, IReadOnlyDictionary<string, string> roleNames, IEnumerable<string> notices,
-        CostSummary? costs, AzureRecommendation[]? recommendations, ChangeLog? changeLog)
+        CostSummary? costs, AzureRecommendation[]? recommendations, ChangeLog? changeLog, IEnumerable<CaptureGap> gaps)
     {
         var resources = new Dictionary<string, TopologyResource>(Ids);
         var connections = new List<Connection>();
@@ -869,7 +966,9 @@ public sealed class AzureCollector(ReadAzureCli read, int parallelism, Collector
             changeLog is null ? null : changeLog with
             {
                 Records = changeLog.Records.Select(record => record with { ResourceId = Cased(record.ResourceId) }).ToArray()
-            });
+            },
+            Gaps: gaps.Distinct().OrderBy(gap => gap.Scope, Ids).ThenBy(gap => gap.Type, Ids)
+                .ThenBy(gap => gap.Description, StringComparer.Ordinal).ToArray() is { Length: > 0 } found ? found : null);
     }
 
     // A role assignment to a managed identity becomes a link from the resource holding that identity to the

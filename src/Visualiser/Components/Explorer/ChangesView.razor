@@ -32,6 +32,13 @@
             {
                 <p class="inspector-hint">Open the resource map to see added, changed and removed resources and links marked on the chart.</p>
             }
+            @if (changes.Uncompared is { IsEmpty: false } uncompared)
+            {
+                <details class="capture-notice changes-uncompared">
+                    <summary>@Labels.NotCompared(uncompared, Index.SecurityChanges?.NotCompared ?? 0)</summary>
+                    <ul>@foreach (var reason in uncompared.Reasons) { <li>@reason</li> }</ul>
+                </details>
+            }
             @if (Index.Snapshot?.ChangeLog is { } coverage && baseline.CapturedAt < coverage.From && !changes.IsEmpty)
             {
                 <p class="inspector-hint">Azure change history starts @coverage.From.ToLocalTime().ToString("dd MMM yyyy · HH:mm"), so changes before then aren't attributed.</p>

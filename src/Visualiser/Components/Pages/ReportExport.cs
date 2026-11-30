@@ -172,6 +172,13 @@ internal static class ReportExport
                 .Append(Chip($"{diff.Added.Length} added", "green")).Append(Chip($"{diff.Removed.Length} removed", "red"))
                 .Append(Chip($"{diff.Changed.Length} changed", "amber")).Append(Chip($"{diff.AddedLinks.Length} new link(s)", "green"))
                 .Append(Chip($"{diff.RemovedLinks.Length} removed link(s)", "red")).Append("</div>");
+            if (diff.Uncompared is { IsEmpty: false } uncompared)
+            {
+                html.Append("<p class=\"meta\">").Append(E(Labels.NotCompared(uncompared, index.SecurityChanges?.NotCompared ?? 0))).Append("</p><ul>");
+                foreach (var reason in uncompared.Reasons)
+                    html.Append("<li>").Append(E(reason)).Append("</li>");
+                html.Append("</ul>");
+            }
             if (index.SecurityChanges is { IsEmpty: false } security)
             {
                 html.Append("<h3>Security changes</h3>");

@@ -704,6 +704,39 @@ public sealed class VisualiserTests(BrowserFixture fixture) : IClassFixture<Brow
     }
 
     [Fact]
+    public async Task Says_what_a_comparison_left_out_because_a_capture_could_not_read_it()
+    {
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(25));
+        var host = await NavigateToIsolatedHostAsync(timeout.Token, seedHistory: true);
+        var earlier = host.RefreshService.Current.History[^1].Name;
+        var current = host.RefreshService.Current.Snapshot!;
+        const string notice = "Subscription-scope collection unavailable or incomplete for Microsoft.Authorization/roleAssignments.";
+        // The same capture, as if its role assignments couldn't be read.
+        var gapped = current with
+        {
+            Resources = current.Resources.Where(resource => resource.Type != CaptureGap.RoleAssignments).ToArray(),
+            Connections = current.Connections.Where(link => !link.From.Contains("/roleAssignments/", StringComparison.OrdinalIgnoreCase) &&
+                !link.Evidence.StartsWith(CaptureGap.RoleAssignments + "/", StringComparison.Ordinal)).ToArray(),
+            Notices = [.. current.Notices, notice],
+            Gaps = [.. current.Gaps ?? [], CaptureGap.Collection(ArmScope.SubscriptionKey(current.Subscriptions[0].Id), CaptureGap.RoleAssignments,
+                notice, transient: true)]
+        };
+        var before = SnapshotDiff.Compare(await host.RefreshService.LoadHistoryAsync(earlier, timeout.Token) ?? current, current).Summary;
+
+        await SnapshotFile.PublishAsync(host.RefreshService.SnapshotPath, gapped, timeout.Token);
+        await page.GotoAsync($"{host.Address.TrimEnd('/')}/?view=changes&compare={earlier}");
+
+        var note = page.Locator(".changes-uncompared");
+        await Expect(note).ToContainTextAsync("Not compared: 1 resource, 3 links, because part of a capture couldn't be read.");
+        await note.Locator("summary").ClickAsync();
+        await Expect(note).ToContainTextAsync("This capture: " + notice);
+        // What the gap hides isn't reported as removed, and the real changes since the earlier capture still are.
+        await Expect(page.GetByLabel("Change summary")).ToContainTextAsync($"{before.Removed} removed");
+        await Expect(page.GetByLabel("Change summary")).ToContainTextAsync($"{before.RemovedLinks} removed link(s)");
+        await Expect(page.GetByLabel("Change summary")).ToContainTextAsync($"{before.Changed} changed");
+    }
+
+    [Fact]
     public async Task Fits_the_chart_to_the_window_and_zooms_with_ctrl_and_the_wheel()
     {
         await ShowResourceMapAsync();
