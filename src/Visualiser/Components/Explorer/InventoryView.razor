@@ -1,0 +1,103 @@
+@* The filtered inventory. Column headings sort it and the filters narrow it, and both are kept in the address. *@
+@{
+    var resources = Model.InventoryResources;
+    var showTags = Index.Resources.Any(resource => resource.Tags is not null);
+    var showCost = Index.Costs is not null;
+}
+<div class="inventory-filters" role="group" aria-label="Inventory filters">
+    <label class="select-control">Type
+        <select aria-label="Filter by type" @onchange='args => Filter("type", args)'>
+            <option value="" selected="@(Model.Options.TypeFilter is null)">All</option>
+            @foreach (var type in Model.TypeValues)
+            {
+                <option value="@type" selected="@Same(Model.Options.TypeFilter, type)">@type</option>
+            }
+        </select>
+    </label>
+    <label class="select-control">Location
+        <select aria-label="Filter by location" @onchange='args => Filter("location", args)'>
+            <option value="" selected="@(Model.Options.LocationFilter is null)">All</option>
+            @foreach (var location in Model.LocationValues)
+            {
+                <option value="@location" selected="@Same(Model.Options.LocationFilter, location)">@location</option>
+            }
+        </select>
+    </label>
+    @if (Index.MultipleSubscriptions)
+    {
+        <label class="select-control">Subscription
+            <select aria-label="Filter by subscription" @onchange='args => Filter("sub", args)'>
+                <option value="" selected="@(Model.Options.SubscriptionFilter is null)">All</option>
+                @foreach (var subscription in Index.Snapshot!.Subscriptions)
+                {
+                    <option value="@subscription.Id" selected="@Same(Model.Options.SubscriptionFilter, subscription.Id)">@subscription.Name</option>
+                }
+            </select>
+        </label>
+    }
+    <label class="select-control">Source
+        <select aria-label="Filter by source" @onchange='args => Filter("source", args)'>
+            <option value="" selected="@(Model.Options.SourceFilter is null)">All</option>
+            @foreach (var source in Model.SourceValues)
+            {
+                <option value="@source" selected="@(Model.Options.SourceFilter == source)">@source</option>
+            }
+        </select>
+    </label>
+    <span class="inventory-count">@resources.Length of @Index.Resources.Length resources</span>
+</div>
+<div class="table-wrap">
+    <table class="inventory-table">
+        <thead>
+            <tr>
+                @Heading("Resource", InventorySort.Name)
+                @Heading("Type", InventorySort.Type)
+                @Heading("Resource group", InventorySort.Group)
+                @Heading("Location", InventorySort.Location)
+                @Heading("Source", InventorySort.Source)
+                @Heading("Exposure", InventorySort.Exposure)
+                @if (showCost) { @Heading("Cost", InventorySort.Cost) }
+                @if (showTags) { <th>Tags</th> }
+            </tr>
+        </thead>
+        <tbody>
+        @foreach (var resource in resources)
+        {
+            var exposure = Index.ExposureOf(resource);
+            <tr @key="resource.Id">
+                <td><button @onclick="() => Navigator.OpenResource(resource.Id)"><Icon Name="@ResourceIcon.For(resource.Type)" /> @resource.Name</button></td>
+                <td>@resource.Type</td><td>@Index.GroupTitle(Index.GroupKey(resource))</td><td>@resource.Location</td><td>@Index.ResourceSource(resource)</td>
+                <td>@if (!resource.External) { <span class="exposure @exposure.ToString().ToLowerInvariant()">@Labels.Exposure(exposure)</span> }</td>
+                @if (showCost) { <td class="number">@Index.OwnCost(resource.Id)</td> }
+                @if (showTags) { <td class="tag-cell">@resource.Tags</td> }
+            </tr>
+        }
+        </tbody>
+    </table>
+</div>
+
+@code {
+    [CascadingParameter] private ExplorerModel Model { get; set; } = null!;
+    [CascadingParameter] private ExplorerNavigator Navigator { get; set; } = null!;
+
+    private TopologyIndex Index => Model.Index;
+
+    private RenderFragment Heading(string label, InventorySort sort) => __builder =>
+    {
+        var active = Model.Options.Sort == sort;
+        <th aria-sort="@(active ? Model.Options.Descending ? "descending" : "ascending" : "none")">
+            <button class="sort-heading" @onclick="() => Sort(sort)">@label<span aria-hidden="true">@(active ? Model.Options.Descending ? " ↓" : " ↑" : "")</span></button>
+        </th>
+    };
+
+    private void Sort(InventorySort sort) => Navigator.Navigate(new Dictionary<string, object?>
+    {
+        ["sort"] = sort == InventorySort.Name ? null : sort.ToString().ToLowerInvariant(),
+        ["desc"] = Model.Options.Sort == sort && !Model.Options.Descending ? "true" : null
+    }, replace: true);
+
+    private void Filter(string name, ChangeEventArgs args) =>
+        Navigator.Set(name, string.IsNullOrWhiteSpace(args.Value as string) ? null : args.Value as string, replace: true);
+
+    private static bool Same(string? left, string? right) => StringComparer.OrdinalIgnoreCase.Equals(left, right);
+}

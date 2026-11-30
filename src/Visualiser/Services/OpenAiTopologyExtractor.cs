@@ -327,6 +327,7 @@ internal sealed class OpenAiTopologyExtractor(HttpClient client, IConfiguration 
 
         var discoveredGroups = groups.Values.ToList();
         var discoveredResources = new List<DocumentResource>();
+        var missing = new List<DocumentReference>();
         foreach (var item in extracted.GetProperty("resources").EnumerateArray())
         {
             var key = String(item, "key");
@@ -351,6 +352,8 @@ internal sealed class OpenAiTopologyExtractor(HttpClient client, IConfiguration 
                 {
                     if (existing is not null)
                         ids.Add(key, existing.Id);
+                    else
+                        missing.Add(new DocumentReference(name, resource.Id, evidence));
                     continue;
                 }
 
@@ -391,7 +394,7 @@ internal sealed class OpenAiTopologyExtractor(HttpClient client, IConfiguration 
             connections.Add(new Connection(from, to, connectionKind, channel, EvidenceSource.Documentation, evidence.Quote, file));
         }
 
-        return new DocumentTopology(discoveredGroups.ToArray(), discoveredResources.ToArray(), connections.ToArray());
+        return new DocumentTopology(discoveredGroups.ToArray(), discoveredResources.ToArray(), connections.ToArray(), missing.ToArray());
     }
 
     private static bool ValidLabel(string value) => value.Length is > 0 and <= 180 && !value.Any(char.IsControl);

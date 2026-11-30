@@ -21,7 +21,7 @@ public static class SnapshotFile
         }
     }
 
-    // Reads the current schema, upgrades a version 1 single-subscription capture, and rejects anything inconsistent.
+    // Reads the current schema, upgrades version 1 and 2 captures, and rejects anything inconsistent.
     public static async Task<AzureSnapshot> ReadAsync(string path, CancellationToken cancellationToken)
     {
         await using var stream = new FileStream(path, FileMode.Open, FileAccess.Read,
@@ -38,6 +38,10 @@ public static class SnapshotFile
             return null;
         if (version == AzureSnapshot.CurrentVersion)
             return root.Deserialize<AzureSnapshot>(AzureSnapshot.Json);
+        // Version 3 added optional resource settings and costs, so a version 2 capture reads as one without them.
+        if (version == 2)
+            return root.Deserialize<AzureSnapshot>(AzureSnapshot.Json) is { } previous
+                ? previous with { Version = AzureSnapshot.CurrentVersion, Costs = null } : null;
         if (version != 1 || root.Deserialize<LegacySnapshot>(AzureSnapshot.Json) is not { } legacy ||
             legacy.Groups is null || string.IsNullOrWhiteSpace(legacy.SubscriptionId))
             return null;

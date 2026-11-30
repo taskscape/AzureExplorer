@@ -1,0 +1,133 @@
+@* What changed since an earlier capture, and a timeline of every archived capture with what changed in each. *@
+<div class="changes">
+    @if (Index.State.History.Length == 0)
+    {
+        <div class="empty-map"><Icon Name="history" Size="28" /><h2>No earlier captures yet</h2><p>Each capture with a changed topology is kept for comparison.</p></div>
+    }
+    else
+    {
+        @if (Model.Options.Compare is null)
+        {
+            <div class="empty-map compact"><Icon Name="history" Size="28" /><h2>Choose a capture to compare</h2><p>No earlier capture with a different topology was found.</p></div>
+        }
+        else if (Index.Baseline is not { } baseline)
+        {
+            <div class="empty-map compact"><Icon Name="history" Size="28" /><h2>That capture could not be read</h2></div>
+        }
+        else if (Index.Diff is { } changes)
+        {
+            <div class="change-summary" aria-label="Change summary">
+                <span class="chip added">@changes.Added.Length added</span>
+                <span class="chip removed">@changes.Removed.Length removed</span>
+                <span class="chip changed">@changes.Changed.Length changed</span>
+                <span class="chip added">@changes.AddedLinks.Length new link(s)</span>
+                <span class="chip removed">@changes.RemovedLinks.Length removed link(s)</span>
+                <span class="change-baseline">Since @baseline.CapturedAt.ToLocalTime().ToString("dd MMM yyyy · HH:mm:ss")</span>
+            </div>
+            @if (changes.IsEmpty)
+            {
+                <p class="inspector-hint changes-empty">No resources, settings or Azure relationships changed since this capture.</p>
+            }
+            else
+            {
+                <p class="inspector-hint">Open the resource map to see added, changed and removed resources and links marked on the chart.</p>
+            }
+            @if (changes.Added.Length > 0)
+            {
+                <h3 class="changes-heading">Added resources</h3>
+                <table class="inventory-table changes-table" aria-label="Added resources">
+                    <tbody>
+                    @foreach (var resource in changes.Added)
+                    {
+                        <tr><td><button @onclick="() => Navigator.OpenResource(resource.Id)"><Icon Name="@ResourceIcon.For(resource.Type)" /> @resource.Name</button></td><td>@resource.Type</td><td>@GroupName(resource)</td></tr>
+                    }
+                    </tbody>
+                </table>
+            }
+            @if (changes.Removed.Length > 0)
+            {
+                <h3 class="changes-heading">Removed resources</h3>
+                <table class="inventory-table changes-table" aria-label="Removed resources">
+                    <tbody>
+                    @foreach (var resource in changes.Removed)
+                    {
+                        <tr><td>@resource.Name</td><td>@resource.Type</td><td>@GroupName(resource)</td></tr>
+                    }
+                    </tbody>
+                </table>
+            }
+            @if (changes.Changed.Length > 0)
+            {
+                <h3 class="changes-heading">Changed resources</h3>
+                <table class="inventory-table changes-table" aria-label="Changed resources">
+                    <tbody>
+                    @foreach (var change in changes.Changed)
+                    {
+                        <tr><td><button @onclick="() => Navigator.OpenResource(change.After.Id)"><Icon Name="@ResourceIcon.For(change.After.Type)" /> @change.After.Name</button></td><td>@Labels.ChangeText(change)</td></tr>
+                    }
+                    </tbody>
+                </table>
+            }
+            @foreach (var (heading, links) in new[] { ("New relationships", changes.AddedLinks), ("Removed relationships", changes.RemovedLinks) })
+            {
+                @if (links.Length > 0)
+                {
+                    <h3 class="changes-heading">@heading</h3>
+                    <table class="inventory-table changes-table" aria-label="@heading">
+                        <tbody>
+                        @foreach (var link in links)
+                        {
+                            <tr><td><span class="relation-type @Labels.RelationClass(link)">@Labels.Kind(link)</span></td><td>@link.Channel</td><td>@Index.Name(link.From) → @Index.Name(link.To)</td></tr>
+                        }
+                        </tbody>
+                    </table>
+                }
+            }
+        }
+
+        <h3 class="changes-heading">Capture timeline</h3>
+        @if (Timeline is null)
+        {
+            <p class="inspector-hint">Reading earlier captures…</p>
+        }
+        else
+        {
+            <table class="inventory-table changes-table timeline" aria-label="Capture timeline">
+                <thead><tr><th>Captured</th><th>Added</th><th>Removed</th><th>Changed</th><th>Links</th><th></th></tr></thead>
+                <tbody>
+                @foreach (var entry in Timeline)
+                {
+                    var summary = entry.SincePrevious;
+                    var current = entry.Entry.Fingerprint == CurrentFingerprint;
+                    <tr @key="entry.Entry.Name" class="@(entry.Entry.Name == Model.Options.Compare ? "compared" : "")">
+                        <td>@entry.Entry.CapturedAt.ToLocalTime().ToString("dd MMM yyyy · HH:mm")@(current ? " (current)" : "")</td>
+                        @if (summary is null)
+                        {
+                            <td colspan="4" class="tag-cell">First archived capture</td>
+                        }
+                        else
+                        {
+                            <td>@Count(summary.Added, "added")</td><td>@Count(summary.Removed, "removed")</td><td>@Count(summary.Changed, "changed")</td>
+                            <td>@Count(summary.AddedLinks, "added")@(summary.AddedLinks > 0 && summary.RemovedLinks > 0 ? " · " : "")@Count(summary.RemovedLinks, "removed")</td>
+                        }
+                        <td>@if (!current && entry.Entry.Name != Model.Options.Compare) { <button @onclick='() => Navigator.Set("compare", entry.Entry.Name)'>Compare</button> }</td>
+                    </tr>
+                }
+                </tbody>
+            </table>
+        }
+    }
+</div>
+
+@code {
+    [CascadingParameter] private ExplorerModel Model { get; set; } = null!;
+    [CascadingParameter] private ExplorerNavigator Navigator { get; set; } = null!;
+    [Parameter] public TimelineEntry[]? Timeline { get; set; }
+    [Parameter] public string? CurrentFingerprint { get; set; }
+
+    private TopologyIndex Index => Model.Index;
+
+    private static string GroupName(TopologyResource resource) => resource.Group.Length > 0 ? resource.Group : "Subscription scope";
+
+    private static string Count(int value, string label) => value == 0 ? "" : $"{value} {label}";
+}

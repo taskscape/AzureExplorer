@@ -4,26 +4,16 @@ using System.Text.Json.Serialization;
 
 namespace AzureArchitecture.Topology;
 
-// Azure tag names are case-insensitive. Value equality keeps snapshot records comparable after a round trip.
-[JsonConverter(typeof(TagSetJsonConverter))]
-public sealed class TagSet : IReadOnlyDictionary<string, string>, IEquatable<TagSet>
+// A case-insensitive, sorted set of names and string values with value equality, so snapshot records stay
+// comparable after a JSON round trip. Tags and captured resource settings both use it.
+public abstract class NameValueSet : IReadOnlyDictionary<string, string>
 {
     private readonly SortedDictionary<string, string> values = new(StringComparer.OrdinalIgnoreCase);
 
-    public TagSet(IEnumerable<KeyValuePair<string, string>> tags)
+    protected NameValueSet(IEnumerable<KeyValuePair<string, string>> entries)
     {
-        foreach (var (key, value) in tags)
+        foreach (var (key, value) in entries)
             values[key] = value;
-    }
-
-    public static TagSet? From(JsonElement tags, TagFilter filter)
-    {
-        if (tags.ValueKind != JsonValueKind.Object || filter.IsEmpty)
-            return null;
-        var selected = tags.EnumerateObject()
-            .Where(tag => tag.Value.ValueKind == JsonValueKind.String && filter.Includes(tag.Name))
-            .Select(tag => KeyValuePair.Create(tag.Name, tag.Value.GetString()!)).ToArray();
-        return selected.Length == 0 ? null : new TagSet(selected);
     }
 
     public string this[string key] => values[key];
@@ -32,13 +22,12 @@ public sealed class TagSet : IReadOnlyDictionary<string, string>, IEquatable<Tag
     public int Count => values.Count;
     public bool ContainsKey(string key) => values.ContainsKey(key);
     public bool TryGetValue(string key, out string value) => values.TryGetValue(key, out value!);
+    public string? GetValueOrDefault(string key) => values.TryGetValue(key, out var value) ? value : null;
     public IEnumerator<KeyValuePair<string, string>> GetEnumerator() => values.GetEnumerator();
     IEnumerator IEnumerable.GetEnumerator() => GetEnumerator();
 
-    public bool Equals(TagSet? other) => other is not null && other.Count == Count &&
-        values.All(tag => other.TryGetValue(tag.Key, out var value) && value.Equals(tag.Value, StringComparison.Ordinal));
-
-    public override bool Equals(object? obj) => Equals(obj as TagSet);
+    public override bool Equals(object? obj) => obj is NameValueSet other && other.GetType() == GetType() && other.Count == Count &&
+        values.All(entry => other.TryGetValue(entry.Key, out var value) && value.Equals(entry.Value, StringComparison.Ordinal));
 
     public override int GetHashCode()
     {
@@ -51,19 +40,41 @@ public sealed class TagSet : IReadOnlyDictionary<string, string>, IEquatable<Tag
         return hash.ToHashCode();
     }
 
-    public override string ToString() => string.Join(", ", values.Select(tag => $"{tag.Key}={tag.Value}"));
+    public override string ToString() => string.Join(", ", values.Select(entry => $"{entry.Key}={entry.Value}"));
 }
 
-public sealed class TagSetJsonConverter : JsonConverter<TagSet>
+public interface INameValueSet<TSelf> where TSelf : NameValueSet, INameValueSet<TSelf>
 {
-    public override TagSet? Read(ref Utf8JsonReader reader, Type typeToConvert, JsonSerializerOptions options) =>
-        JsonSerializer.Deserialize<Dictionary<string, string>>(ref reader, options) is { Count: > 0 } tags ? new TagSet(tags) : null;
+    static abstract TSelf Create(IEnumerable<KeyValuePair<string, string>> entries);
+}
 
-    public override void Write(Utf8JsonWriter writer, TagSet value, JsonSerializerOptions options)
+// Azure tag names are case-insensitive.
+[JsonConverter(typeof(NameValueSetJsonConverter<TagSet>))]
+public sealed class TagSet(IEnumerable<KeyValuePair<string, string>> tags) : NameValueSet(tags), INameValueSet<TagSet>
+{
+    public static TagSet Create(IEnumerable<KeyValuePair<string, string>> entries) => new(entries);
+
+    public static TagSet? From(JsonElement tags, TagFilter filter)
+    {
+        if (tags.ValueKind != JsonValueKind.Object || filter.IsEmpty)
+            return null;
+        var selected = tags.EnumerateObject()
+            .Where(tag => tag.Value.ValueKind == JsonValueKind.String && filter.Includes(tag.Name))
+            .Select(tag => KeyValuePair.Create(tag.Name, tag.Value.GetString()!)).ToArray();
+        return selected.Length == 0 ? null : new TagSet(selected);
+    }
+}
+
+public sealed class NameValueSetJsonConverter<T> : JsonConverter<T> where T : NameValueSet, INameValueSet<T>
+{
+    public override T? Read(ref Utf8JsonReader reader, Type typeToConvert, JsonSerializerOptions options) =>
+        JsonSerializer.Deserialize<Dictionary<string, string>>(ref reader, options) is { Count: > 0 } entries ? T.Create(entries) : null;
+
+    public override void Write(Utf8JsonWriter writer, T value, JsonSerializerOptions options)
     {
         writer.WriteStartObject();
-        foreach (var (key, tag) in value)
-            writer.WriteString(key, tag);
+        foreach (var (key, entry) in value)
+            writer.WriteString(key, entry);
         writer.WriteEndObject();
     }
 }

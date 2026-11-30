@@ -7,21 +7,30 @@ namespace AzureArchitecture.Tests.Simulation;
 
 internal sealed class AzureCliReplay
 {
+    public const string ManagementGroup = "mg-northstar";
+    private const string CostQuery = "/providers/Microsoft.CostManagement/query?api-version=" + AzureCollector.CostQueryVersion;
     private readonly JsonElement accounts = Read("account-list.json");
     private readonly JsonElement groups = Read("group-list.json");
     private readonly JsonElement inventory = Read("resource-list.json");
     private readonly JsonElement providers = Read("provider-show.json");
     private readonly JsonElement collections = Read("rest.json");
+    private readonly JsonElement costs = Read("cost-query.json");
     private readonly Dictionary<string, JsonElement> details = Read("resource-show.json").EnumerateArray()
         .ToDictionary(resource => resource.GetProperty("id").GetString()!, StringComparer.OrdinalIgnoreCase);
 
     public ConcurrentQueue<string> Requests { get; } = new();
     public CollectorOptions Options { get; init; } = new();
     public bool ResourceGraphAvailable { get; init; } = true;
+    public bool CostsAvailable { get; init; } = true;
     public int ResourceGraphPageSize { get; init; } = 8;
 
     public Task<AzureSnapshot> CaptureAsync(CancellationToken cancellationToken) =>
         new AzureCollector(ReadAsync, 6, Options).CollectAsync(cancellationToken);
+
+    public bool IsResource(string id) => details.ContainsKey(id);
+
+    public IEnumerable<string> ResourceTypes => inventory.EnumerateArray().Select(item => item.GetProperty("type").GetString()!)
+        .Distinct(StringComparer.OrdinalIgnoreCase);
 
     public Task<JsonElement> ReadAsync(CancellationToken cancellationToken, params string[] arguments)
     {
@@ -41,6 +50,8 @@ internal sealed class AzureCliReplay
             ["resource", "show", "--ids", var id] => details[id],
             ["provider", "show", "--namespace", var provider] => providers.GetProperty(provider),
             ["rest", "--method", "post", "--url", AzureCollector.ResourceGraphPath, "--body", var body] => ResourceGraph(body),
+            ["rest", "--method", "post", "--url", var url, "--body", var body] when url.Split('?')[0].EndsWith(CostQuery.Split('?')[0], StringComparison.Ordinal) =>
+                Cost(url, body, subscription),
             ["rest", "--method", "get", "--url", var url] => collections.GetProperty(Uri.UnescapeDataString(url)),
             _ => throw new InvalidDataException($"No replay for Azure CLI arguments: {string.Join(' ', arguments)}")
         };
@@ -58,24 +69,59 @@ internal sealed class AzureCliReplay
         if (!ResourceGraphAvailable)
             throw new InvalidOperationException("Simulated Resource Graph failure.");
         using var request = JsonDocument.Parse(body);
-        var subscriptions = request.RootElement.GetProperty("subscriptions").EnumerateArray().Select(item => item.GetString()!).ToHashSet();
-        if (request.RootElement.GetProperty("query").GetString() != AzureCollector.ResourceGraphQuery)
-            throw new InvalidDataException("Unexpected Resource Graph query.");
-        var options = request.RootElement.GetProperty("options");
-        var offset = options.TryGetProperty("$skipToken", out var token) ? int.Parse(token.GetString()!["offset-".Length..]) : 0;
+        var root = request.RootElement;
+        HashSet<string> subscriptions;
+        if (root.TryGetProperty("managementGroups", out var managementGroups))
+        {
+            if (managementGroups.EnumerateArray().Select(item => item.GetString()).SingleOrDefault() != ManagementGroup)
+                throw new InvalidOperationException("Simulated unknown management group.");
+            subscriptions = accounts.EnumerateArray().Select(account => account.GetProperty("id").GetString()!).ToHashSet();
+        }
+        else
+            subscriptions = root.GetProperty("subscriptions").EnumerateArray().Select(item => item.GetString()!).ToHashSet();
 
-        var rows = inventory.EnumerateArray()
-            .Where(item => subscriptions.Contains(item.GetProperty("id").GetString()!.Split('/')[2]))
-            .OrderBy(item => item.GetProperty("id").GetString(), StringComparer.OrdinalIgnoreCase)
-            .Select(item => details.TryGetValue(item.GetProperty("id").GetString()!, out var detail) &&
-                detail.ValueKind == JsonValueKind.Object && !detail.TryGetProperty("error", out _) ? detail : item)
-            .ToArray();
+        var query = root.GetProperty("query").GetString();
+        JsonElement[] rows = query switch
+        {
+            AzureCollector.ResourceGraphQuery => inventory.EnumerateArray()
+                .Where(item => subscriptions.Contains(item.GetProperty("id").GetString()!.Split('/')[2]))
+                .OrderBy(item => item.GetProperty("id").GetString(), StringComparer.OrdinalIgnoreCase)
+                .Select(item => details.TryGetValue(item.GetProperty("id").GetString()!, out var detail) &&
+                    detail.ValueKind == JsonValueKind.Object && !detail.TryGetProperty("error", out _) ? detail : item)
+                .ToArray(),
+            AzureCollector.ResourceGroupQuery => groups.EnumerateArray()
+                .Where(item => subscriptions.Contains(item.GetProperty("id").GetString()!.Split('/')[2]))
+                .OrderBy(item => item.GetProperty("id").GetString(), StringComparer.OrdinalIgnoreCase).ToArray(),
+            AzureCollector.SubscriptionQuery when managementGroups.ValueKind == JsonValueKind.Array => accounts.EnumerateArray()
+                .Select(account => JsonSerializer.SerializeToElement(new
+                {
+                    subscriptionId = account.GetProperty("id").GetString(), name = account.GetProperty("name").GetString(),
+                    tenantId = account.GetProperty("tenantId").GetString(), state = account.GetProperty("state").GetString()
+                })).ToArray(),
+            _ => throw new InvalidDataException("Unexpected Resource Graph query.")
+        };
+
+        var options = root.GetProperty("options");
+        var offset = options.TryGetProperty("$skipToken", out var token) ? int.Parse(token.GetString()!["offset-".Length..]) : 0;
         var page = rows.Skip(offset).Take(ResourceGraphPageSize).ToArray();
         var next = offset + page.Length;
         var result = new Dictionary<string, object?> { ["totalRecords"] = rows.Length, ["count"] = page.Length, ["data"] = page };
         if (next < rows.Length)
             result["$skipToken"] = $"offset-{next}";
         return JsonSerializer.SerializeToElement(result);
+    }
+
+    private JsonElement Cost(string url, string body, string subscription)
+    {
+        if (!CostsAvailable)
+            throw new InvalidOperationException("Simulated Cost Management refusal.");
+        using var request = JsonDocument.Parse(body);
+        var dataset = request.RootElement.GetProperty("dataset");
+        if (request.RootElement.GetProperty("type").GetString() != "ActualCost" ||
+            dataset.GetProperty("grouping")[0].GetProperty("name").GetString() != "ResourceId" ||
+            !url.StartsWith($"/subscriptions/{subscription}/", StringComparison.Ordinal))
+            throw new InvalidDataException("Unexpected Cost Management query.");
+        return costs.GetProperty(Uri.UnescapeDataString(url));
     }
 
     private static JsonElement InSubscription(JsonElement items, string subscription) => JsonSerializer.SerializeToElement(

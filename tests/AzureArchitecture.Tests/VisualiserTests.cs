@@ -106,6 +106,8 @@ public sealed class VisualiserTests(BrowserFixture fixture) : IClassFixture<Brow
     public async Task Resource_map_draws_arrowheads_at_the_correct_targets_and_places_all_cards_inside_the_canvas()
     {
         await ShowResourceMapAsync();
+        await page.GetByRole(AriaRole.Checkbox, new() { Name = "Child resources" }).CheckAsync();
+        await Expect(page).ToHaveURLAsync(new Regex(@"[?&]children=true"));
         await Expect(Chart.Locator(".map-node")).ToHaveCountAsync(67);
         // Generic ARM references are hidden until requested.
         await Expect(Chart.Locator("path.edge")).ToHaveCountAsync(41);
@@ -185,6 +187,7 @@ public sealed class VisualiserTests(BrowserFixture fixture) : IClassFixture<Brow
     public async Task Filters_dependencies_and_references_without_hiding_documented_flows_then_toggles_sources()
     {
         await ShowResourceMapAsync();
+        await page.GetByRole(AriaRole.Checkbox, new() { Name = "Child resources" }).CheckAsync();
         var vpn = Edge("Documented dependency", "Warehouse Bridge", "vgw-northstar-hub");
         var flow = Edge("Documented flow", "Warehouse Bridge", "stock-adjustments");
         await Expect(vpn).ToHaveTextAsync("Hybrid VPN route");
@@ -420,8 +423,143 @@ public sealed class VisualiserTests(BrowserFixture fixture) : IClassFixture<Brow
         await Sidebar.GetByRole(AriaRole.Button, new() { Name = "All resources" }).ClickAsync();
         var csv = await page.RunAndWaitForDownloadAsync(() => page.GetByRole(AriaRole.Button, new() { Name = "Export CSV" }).ClickAsync());
         var text = await File.ReadAllTextAsync((await csv.PathAsync())!);
-        Assert.StartsWith("Name,Type,Group,Location,Subscription,Source,Tags,ID\r\n", text);
+        Assert.StartsWith("Name,Type,Group,Location,Subscription,Source,Tags,ID,Exposure,Cost,Currency\r\n", text);
         Assert.Contains("order-routing-api,Microsoft.Web/sites,rg-northstar-commerce,westeurope,Northstar Distribution | Simulated Azure,Azure inventory,", text);
+    }
+
+    [Fact]
+    public async Task Traces_impact_dependencies_and_group_neighbourhoods_from_the_inspector()
+    {
+        await ShowResourceMapAsync();
+        await Expect(page.GetByText("Child resources are shown inside their parents.", new() { Exact = false })).ToBeVisibleAsync();
+        await Expect(Node("order-events")).ToHaveCountAsync(0);
+        await Node("sb-northstar-orders").ClickAsync();
+        var trace = Inspector.GetByRole(AriaRole.Group, new() { Name = "Trace direction" });
+        await trace.GetByRole(AriaRole.Button, new() { Name = "Impact", Exact = true }).ClickAsync();
+
+        await Expect(page).ToHaveURLAsync(new Regex(@"[?&]trace=impact"));
+        await Expect(Chart.Locator(".map-node.trace-root")).ToContainTextAsync("sb-northstar-orders");
+        await Expect(Node("fulfillment-worker")).ToBeVisibleAsync();
+        await Expect(Node("Warehouse Bridge")).ToBeVisibleAsync();
+        // The App Service plan hosts an app that uses the namespace, but nothing about the plan depends on it.
+        await Expect(Node("asp-northstar-commerce")).ToHaveCountAsync(0);
+        await Expect(Inspector).ToContainTextAsync("depend on it or receive its data");
+
+        await Inspector.GetByRole(AriaRole.Combobox, new() { Name = "Trace depth" }).SelectOptionAsync("1");
+        await Expect(page).ToHaveURLAsync(new Regex(@"[?&]depth=1"));
+        await Expect(Chart.Locator(".map-node")).ToHaveCountAsync(3);
+        await trace.GetByRole(AriaRole.Button, new() { Name = "Dependencies", Exact = true }).ClickAsync();
+        await Expect(page).ToHaveURLAsync(new Regex(@"[?&]trace=dependencies"));
+        await Expect(Node("order-routing-api")).ToBeVisibleAsync();
+        await Inspector.GetByRole(AriaRole.Button, new() { Name = "Clear trace" }).ClickAsync();
+        await Expect(page).Not.ToHaveURLAsync(new Regex(@"[?&]trace="));
+        await Expect(Chart.Locator(".map-node.trace-root")).ToHaveCountAsync(0);
+
+        await Sidebar.GetByRole(AriaRole.Button, new() { Name = "Overview" }).ClickAsync();
+        await Node("rg-northstar-messaging").ClickAsync();
+        await trace.GetByRole(AriaRole.Button, new() { Name = "Neighbourhood", Exact = true }).ClickAsync();
+        await Expect(page).ToHaveURLAsync(new Regex(@"[?&]trace=near"));
+        await Expect(Chart.Locator(".map-node.trace-root")).ToContainTextAsync("rg-northstar-messaging");
+        await Expect(Node("Warsaw Fulfillment Systems")).ToBeVisibleAsync();
+        await Expect(Node("rg-northstar-monitoring")).ToHaveCountAsync(0);
+    }
+
+    [Fact]
+    public async Task Security_review_lists_findings_and_marks_internet_reachable_resources()
+    {
+        await Sidebar.GetByRole(AriaRole.Button, new() { Name = "Security" }).ClickAsync();
+        await Expect(page.GetByLabel("Exposure summary")).ToContainTextAsync("3 public");
+        var findings = page.GetByRole(AriaRole.Table, new() { Name = "Security findings" });
+        await Expect(findings.Locator("tr").Filter(new() { HasText = "Allows TLS below 1.2" })).ToContainTextAsync("eh-northstar-telemetry");
+        await Expect(page.GetByRole(AriaRole.Table, new() { Name = "Reachable resources" })).ToContainTextAsync("limited by firewall rules");
+
+        await findings.GetByRole(AriaRole.Button, new() { Name = "order-routing-api" }).First.ClickAsync();
+        await Expect(page.GetByRole(AriaRole.Heading, new() { Name = "order-routing-api", Exact = true, Level = 1 })).ToBeVisibleAsync();
+        var security = Inspector.GetByLabel("Security");
+        await Expect(security).ToContainTextAsync("Public network access is enabled for all networks");
+        await Expect(security).ToContainTextAsync("HTTPS only");
+
+        await ShowResourceMapAsync();
+        await page.GetByRole(AriaRole.Checkbox, new() { Name = "Public only" }).CheckAsync();
+        await Expect(page).ToHaveURLAsync(new Regex(@"[?&]exposed=true"));
+        // The Front Door profile is kept because its endpoint, folded inside it, is public.
+        await Expect(Chart.Locator(".map-node")).ToHaveCountAsync(3);
+        await Expect(Chart.Locator(".map-node:not(.exposed)")).ToHaveCountAsync(0);
+        await Expect(Node("afd-northstar-commerce")).ToBeVisibleAsync();
+    }
+
+    [Fact]
+    public async Task Documentation_drift_compares_documented_links_with_the_azure_configuration()
+    {
+        await Sidebar.GetByRole(AriaRole.Button, new() { Name = "Documentation drift" }).ClickAsync();
+        await Expect(page.GetByRole(AriaRole.Heading, new() { Name = "Documentation drift", Exact = true })).ToBeVisibleAsync();
+        var summary = page.GetByLabel("Drift summary");
+        await Expect(summary).ToContainTextAsync("2 confirmed by Azure");
+        await Expect(summary).ToContainTextAsync("4 without Azure evidence");
+        var unconfirmed = page.GetByRole(AriaRole.Table, new() { Name = "Documented without Azure evidence" });
+        await Expect(unconfirmed.Locator("tr").Filter(new() { HasText = "Validated orders" })).ToContainTextAsync("order-routing-api → order-intake");
+        var unmentioned = page.GetByRole(AriaRole.Table, new() { Name = "Resources not mentioned in the documentation" });
+        await Expect(unmentioned).ToContainTextAsync("asp-northstar-commerce");
+        await Expect(unmentioned).Not.ToContainTextAsync("order-routing-api");
+        await Expect(page.GetByRole(AriaRole.Table, new() { Name = "Undocumented Azure relationships" })).ToContainTextAsync("Private Link");
+    }
+
+    [Fact]
+    public async Task Inventory_sorts_and_filters_by_column_and_shows_exposure_and_cost()
+    {
+        await Sidebar.GetByRole(AriaRole.Button, new() { Name = "All resources" }).ClickAsync();
+        var rows = page.Locator(".inventory-table tbody tr");
+        await Expect(page.Locator(".metrics")).ToContainTextAsync("522");
+
+        await page.Locator(".inventory-table th").GetByRole(AriaRole.Button, new() { Name = "Cost" }).ClickAsync();
+        await Expect(page).ToHaveURLAsync(new Regex(@"[?&]sort=cost"));
+        await Expect(rows.First).ToContainTextAsync("sql-northstar-fulfillment");
+        await Expect(rows.First).ToContainTextAsync("310");
+        await Expect(page.Locator(".inventory-table th[aria-sort='ascending']")).ToContainTextAsync("Cost");
+
+        await page.GetByRole(AriaRole.Combobox, new() { Name = "Filter by type" }).SelectOptionAsync("Microsoft.Web/sites");
+        await Expect(page).ToHaveURLAsync(new Regex(@"[?&]type=Microsoft.Web%2Fsites"));
+        await Expect(rows).ToHaveCountAsync(1);
+        await Expect(rows).ToContainTextAsync("order-routing-api");
+        await Expect(rows).ToContainTextAsync("Public");
+        await Expect(page.Locator(".inventory-count")).ToContainTextAsync("1 of 67");
+    }
+
+    [Fact]
+    public async Task Marks_added_changed_and_removed_resources_on_charts_and_lists_the_capture_timeline()
+    {
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(25));
+        await NavigateToIsolatedHostAsync(timeout.Token, seedHistory: true);
+        await Sidebar.GetByRole(AriaRole.Button, new() { Name = "Changes" }).ClickAsync();
+        var summary = page.GetByLabel("Change summary");
+        await Expect(summary).ToContainTextAsync("1 removed");
+        await Expect(summary).ToContainTextAsync("2 changed");
+        await Expect(page.GetByRole(AriaRole.Table, new() { Name = "Changed resources" })).ToContainTextAsync("Public network access Enabled → Disabled");
+        await Expect(page.GetByRole(AriaRole.Table, new() { Name = "Capture timeline" }).Locator("tbody tr")).ToHaveCountAsync(2);
+
+        await Sidebar.GetByRole(AriaRole.Button, new() { Name = "rg-northstar-commerce" }).ClickAsync();
+        await Expect(page).ToHaveURLAsync(new Regex(@"[?&]compare="));
+        await Expect(Chart.Locator(".map-node.removed")).ToContainTextAsync("legacy-orders-cache");
+        await Expect(Chart.Locator(".map-node.removed")).ToContainTextAsync("Removed");
+        await Expect(Node("asp-northstar-commerce")).ToContainTextAsync("Changed");
+        await Expect(Edge("Removed link", "order-routing-api", "legacy-orders-cache")).ToHaveTextAsync("Session cache");
+        await Expect(Chart.GetByRole(AriaRole.Button, new() { Name = "Open legacy-orders-cache" })).ToHaveCountAsync(0);
+    }
+
+    [Fact]
+    public async Task Fits_the_chart_to_the_window_and_zooms_with_ctrl_and_the_wheel()
+    {
+        await ShowResourceMapAsync();
+        var layer = Chart.Locator(".graph-layer");
+        await page.GetByRole(AriaRole.Button, new() { Name = "Fit to screen", Exact = true }).ClickAsync();
+        await Expect(layer).Not.ToHaveAttributeAsync("style", new Regex(@"scale\(1\)"));
+        var fitted = await layer.GetAttributeAsync("style");
+
+        await Chart.HoverAsync();
+        await page.Keyboard.DownAsync("Control");
+        await page.Mouse.WheelAsync(0, -120);
+        await page.Keyboard.UpAsync("Control");
+        await Expect(layer).Not.ToHaveAttributeAsync("style", fitted!);
     }
 
     private TopologyResource Resource(string name) =>
@@ -435,9 +573,9 @@ public sealed class VisualiserTests(BrowserFixture fixture) : IClassFixture<Brow
     }
 
     private async Task<SimulationHost> NavigateToIsolatedHostAsync(CancellationToken cancellationToken,
-        bool includeSnapshot = true, bool autoAnalyse = true)
+        bool includeSnapshot = true, bool autoAnalyse = true, bool seedHistory = false)
     {
-        isolatedHost = await SimulationHost.StartAsync(0, cancellationToken, includeSnapshot, autoAnalyse);
+        isolatedHost = await SimulationHost.StartAsync(0, cancellationToken, includeSnapshot, autoAnalyse, seedHistory);
         await NavigateAsync(isolatedHost.Address);
         return isolatedHost;
     }

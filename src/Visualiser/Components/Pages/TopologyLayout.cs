@@ -3,15 +3,28 @@ using AzureArchitecture.Topology;
 
 namespace AzureArchitecture.Visualiser.Components.Pages;
 
+internal enum NodeMark { None, Added, Changed, Removed }
+
 internal sealed record MapNode(string Key, string Name, string Subtitle, string Icon,
-    string Badge, string Meta, TopologyResource? Resource = null, string? Group = null, bool Added = false)
+    string Badge, string Meta, TopologyResource? Resource = null, string? Group = null, NodeMark Mark = NodeMark.None,
+    bool Exposed = false)
 {
-    public bool CanOpen => Group is not null || Resource is not null;
+    public bool CanOpen => Mark != NodeMark.Removed && (Group is not null || Resource is not null);
+    public bool Added => Mark == NodeMark.Added;
+
+    // The status shown in the card footer in place of its detail while a comparison is selected.
+    public string Footer => Mark switch
+    {
+        NodeMark.Added => "New",
+        NodeMark.Changed => "Changed",
+        NodeMark.Removed => "Removed",
+        _ => Meta
+    };
 }
 
-internal sealed record MapEdge(string From, string To, Connection[] Links)
+internal sealed record MapEdge(string From, string To, Connection[] Links, bool Removed = false)
 {
-    public string Style => Links[0].Source == EvidenceSource.Documentation ? "documented" : Links[0].Kind switch
+    public string Style => Removed ? "removed" : Links[0].Source == EvidenceSource.Documentation ? "documented" : Links[0].Kind switch
     {
         ConnectionKind.DataFlow => "flow",
         ConnectionKind.Dependency => "dependency",
@@ -36,13 +49,15 @@ internal sealed record MapCard(MapNode Node, int Left, int Top, int Height);
 internal sealed record MapArrow(MapEdge Edge, string Path, string[] Labels, int Left, int LabelBottom, int Width);
 
 // A layered layout. Linked cards are ranked so arrows run downwards from dependent to dependency, ordered to
-// reduce crossings, and wrapped at three columns. Unlinked cards follow in a compact grid. Every arrow leaves
-// its source from the bottom on its own labelled lane in the gap below, uses the gutters between columns to
-// pass other rows, and enters its target from the top, or from the bottom when the target is not lower down.
+// reduce crossings, and wrapped at three to eight columns depending on the size of the chart. Unlinked cards
+// follow in a compact grid. Every arrow leaves its source from the bottom on its own labelled lane in the gap
+// below, uses the gutters between columns to pass other rows, and enters its target from the top, or from the
+// bottom when the target is not lower down.
 internal sealed class MapLayout
 {
     public const int CardWidth = 248;
-    private const int MaxColumns = 3;
+    private const int MinColumns = 3;
+    private const int MaxColumns = 8;
     private const int Gutter = 150;
     private const int SideChannel = 70;
     private const int Margin = 24;
@@ -51,64 +66,23 @@ internal sealed class MapLayout
     private const int LabelLineHeight = 14;
     private static readonly StringComparer Ids = StringComparer.OrdinalIgnoreCase;
 
-    public MapLayout(MapNode[] nodes, MapEdge[] edges)
+    // Larger charts use more columns, up to eight, so they grow in both directions instead of only downwards.
+    public MapLayout(MapNode[] nodes, MapEdge[] edges, int? columns = null)
     {
+        var maxColumns = Math.Clamp(columns ?? (int)Math.Ceiling(Math.Sqrt(nodes.Length / 2.0)), MinColumns, MaxColumns);
         var index = new Dictionary<string, int>(Ids);
         for (var position = 0; position < nodes.Length; position++)
             index.TryAdd(nodes[position].Key, position);
         var routes = edges.Select((edge, position) => new Route(edge, index[edge.From], index[edge.To], position)).ToArray();
-        var (rows, columnOf, columns) = Arrange(nodes.Length, routes);
+        var (rows, columnOf, columnCount) = Arrange(nodes.Length, routes, maxColumns);
 
         var rowOf = new int[nodes.Length];
         for (var row = 0; row < rows.Count; row++)
             foreach (var node in rows[row])
                 rowOf[node] = row;
 
-        // Lanes: every arrow gets a labelled departure lane below its source row, and a thin arrival lane
-        // when it must travel through a gutter to reach its target.
-        var departures = new List<Route>[rows.Count];
-        var arrivals = new List<Route>[rows.Count];
-        for (var row = 0; row < rows.Count; row++)
-            (departures[row], arrivals[row]) = ([], []);
-        foreach (var route in routes)
-        {
-            var (from, to) = (rowOf[route.From], rowOf[route.To]);
-            departures[from].Add(route);
-            if (to > from + 1)
-                arrivals[to - 1].Add(route);
-            else if (to < from)
-                arrivals[to].Add(route);
-        }
-
-        Columns = columns;
-        var cards = new MapCard?[nodes.Length];
-        var departureLane = new Dictionary<int, int>();
-        var arrivalLane = new Dictionary<int, int>();
-        var labelHeights = routes.ToDictionary(route => route.Index, route => LabelHeight(route.Edge.Labels));
-        var top = TopSpace;
-        for (var row = 0; row < rows.Count; row++)
-        {
-            var height = rows[row].Max(node => CardHeight(nodes[node]));
-            foreach (var node in rows[row])
-                cards[node] = new MapCard(nodes[node], X(columnOf[node]), top, height);
-
-            var cursor = top + height + 12;
-            foreach (var route in departures[row].OrderBy(route => columnOf[route.From]).ThenBy(route => columnOf[route.To]))
-            {
-                departureLane[route.Index] = cursor + labelHeights[route.Index] + 6;
-                cursor = departureLane[route.Index] + 10;
-            }
-            foreach (var route in arrivals[row].OrderBy(route => columnOf[route.To]))
-            {
-                arrivalLane[route.Index] = cursor + 4;
-                cursor = arrivalLane[route.Index] + 8;
-            }
-            top = cursor + 22;
-        }
-
-        Cards = cards.Select(card => card!).ToArray();
-        Width = Margin * 2 + columns * CardWidth + (columns - 1) * Gutter + (columns == 1 && routes.Length > 0 ? SideChannel : 0);
-        Height = Math.Max(290, top + Margin - 22);
+        Columns = columnCount;
+        Width = Margin * 2 + columnCount * CardWidth + (columnCount - 1) * Gutter + (columnCount == 1 && routes.Length > 0 ? SideChannel : 0);
 
         // Ports: arrows leave and enter cards at evenly spaced points, ordered by the far end to limit crossings.
         var ports = new Dictionary<(int Route, bool Source), int>();
@@ -125,28 +99,113 @@ internal sealed class MapLayout
             foreach (var side in new[] { below, above })
             {
                 for (var slot = 0; slot < side.Length; slot++)
-                    ports[(side[slot].Route.Index, side[slot].Source)] = Cards[node].Left + 16 +
+                    ports[(side[slot].Route.Index, side[slot].Source)] = X(columnOf[node]) + 16 +
                         (int)((CardWidth - 32) * (slot + 0.5) / side.Length);
             }
         }
 
-        Arrows = routes.Select(route =>
+        // The horizontal run of each arrow along its departure lane, and the label centred on it.
+        var runs = routes.ToDictionary(route => route.Index, route =>
         {
-            var (source, target) = (Cards[route.From], Cards[route.To]);
             var (fromRow, toRow) = (rowOf[route.From], rowOf[route.To]);
             var startX = ports[(route.Index, true)];
             var endX = ports[(route.Index, false)];
-            var lane = departureLane[route.Index];
-            var enterFromTop = toRow > fromRow;
-            var end = enterFromTop ? target.Top - 5 : target.Top + target.Height + 5;
             var direct = toRow == fromRow + 1 || toRow == fromRow;
             var turn = direct ? endX : GutterX(columnOf[route.From], columnOf[route.To], route.Index);
-            var path = direct
-                ? Invariant($"M {startX} {source.Top + source.Height} V {lane} H {endX} V {end}")
-                : Invariant($"M {startX} {source.Top + source.Height} V {lane} H {turn} V {arrivalLane[route.Index]} H {endX} V {end}");
             var left = Math.Clamp((startX + turn) / 2 - LabelWidth / 2, 4, Math.Max(4, Width - LabelWidth - 4));
-            return new MapArrow(route.Edge, path, route.Edge.Labels, left, lane - 6, LabelWidth);
+            return new Run(startX, endX, turn, direct, left,
+                Math.Min(Math.Min(startX, turn), left) - 10, Math.Max(Math.Max(startX, turn), left + LabelWidth) + 10);
+        });
+
+        // Lanes: arrows leaving a row share a labelled departure lane in the gap below it when neither their runs
+        // nor their labels overlap. An arrow that must travel through a gutter also gets a thin arrival lane.
+        var departures = new List<Route>[rows.Count];
+        var arrivals = new List<Route>[rows.Count];
+        for (var row = 0; row < rows.Count; row++)
+            (departures[row], arrivals[row]) = ([], []);
+        foreach (var route in routes)
+        {
+            var (from, to) = (rowOf[route.From], rowOf[route.To]);
+            departures[from].Add(route);
+            if (to > from + 1)
+                arrivals[to - 1].Add(route);
+            else if (to < from)
+                arrivals[to].Add(route);
+        }
+
+        var cards = new MapCard?[nodes.Length];
+        var departureLane = new Dictionary<int, int>();
+        var arrivalLane = new Dictionary<int, int>();
+        var top = TopSpace;
+        for (var row = 0; row < rows.Count; row++)
+        {
+            var height = rows[row].Max(node => CardHeight(nodes[node]));
+            foreach (var node in rows[row])
+                cards[node] = new MapCard(nodes[node], X(columnOf[node]), top, height);
+
+            var lanes = new List<Lane>();
+            foreach (var route in departures[row].OrderBy(route => columnOf[route.From]).ThenBy(route => columnOf[route.To]))
+            {
+                var run = runs[route.Index];
+                var lane = lanes.FirstOrDefault(lane => lane.Spans.All(span => span.To < run.From || run.To < span.From));
+                if (lane is null)
+                    lanes.Add(lane = new Lane());
+                lane.Spans.Add((run.From, run.To));
+                lane.Routes.Add(route.Index);
+                lane.Height = Math.Max(lane.Height, LabelHeight(route.Edge.Labels));
+            }
+
+            var cursor = top + height + 12;
+            foreach (var lane in lanes)
+            {
+                var y = cursor + lane.Height + 6;
+                foreach (var route in lane.Routes)
+                    departureLane[route] = y;
+                cursor = y + 10;
+            }
+            foreach (var route in arrivals[row].OrderBy(route => columnOf[route.To]))
+            {
+                arrivalLane[route.Index] = cursor + 4;
+                cursor = arrivalLane[route.Index] + 8;
+            }
+            top = cursor + 22;
+        }
+
+        Cards = cards.Select(card => card!).ToArray();
+        Height = Math.Max(290, top + Margin - 22);
+
+        Arrows = routes.Select(route =>
+        {
+            var (source, target) = (Cards[route.From], Cards[route.To]);
+            var run = runs[route.Index];
+            var lane = departureLane[route.Index];
+            var end = rowOf[route.To] > rowOf[route.From] ? target.Top - 5 : target.Top + target.Height + 5;
+            var path = run.Direct
+                ? Invariant($"M {run.StartX} {source.Top + source.Height} V {lane} H {run.EndX} V {end}")
+                : Invariant($"M {run.StartX} {source.Top + source.Height} V {lane} H {run.Turn} V {arrivalLane[route.Index]} H {run.EndX} V {end}");
+            return new MapArrow(route.Edge, path, route.Edge.Labels, run.Left, lane - 6, LabelWidth);
         }).ToArray();
+    }
+
+    // Lays out a larger chart with each column count from three to eight and keeps the one that fits a panel of
+    // the given width-to-height ratio at the largest scale. Arrow lanes make height hard to predict, so measuring
+    // beats a formula. Small charts keep the default.
+    public static MapLayout Fit(MapNode[] nodes, MapEdge[] edges, double aspect = 2)
+    {
+        if (nodes.Length <= 12)
+            return new MapLayout(nodes, edges);
+        MapLayout? best = null;
+        var bestSize = double.MaxValue;
+        for (var columns = MinColumns; columns <= MaxColumns; columns++)
+        {
+            var candidate = new MapLayout(nodes, edges, columns);
+            var size = Math.Max(candidate.Width / aspect, candidate.Height);
+            if (size < bestSize * .97)
+                (best, bestSize) = (candidate, size);
+            if (candidate.Columns < columns)
+                break;
+        }
+        return best!;
     }
 
     public MapCard[] Cards { get; }
@@ -173,7 +232,7 @@ internal sealed class MapLayout
         return X(gutter) + CardWidth + Gutter / 2 + spread;
     }
 
-    private static (List<int[]> Rows, int[] ColumnOf, int Columns) Arrange(int count, Route[] routes)
+    private static (List<int[]> Rows, int[] ColumnOf, int Columns) Arrange(int count, Route[] routes, int maxColumns)
     {
         var successors = new List<int>[count];
         var predecessors = new List<int>[count];
@@ -280,7 +339,7 @@ internal sealed class MapLayout
         }
 
         var isolated = Enumerable.Range(0, count).Where(node => !linked[node]).ToArray();
-        var columns = Math.Clamp(Math.Max(layers.Count == 0 ? 0 : layers.Max(layer => layer.Count), isolated.Length), 1, MaxColumns);
+        var columns = Math.Clamp(Math.Max(layers.Count == 0 ? 0 : layers.Max(layer => layer.Count), isolated.Length), 1, maxColumns);
         var rows = layers.SelectMany(layer => layer.Chunk(columns)).ToList();
         var columnOf = new int[count];
         var placed = new bool[count];
@@ -325,6 +384,15 @@ internal sealed class MapLayout
     }
 
     private sealed record Route(MapEdge Edge, int From, int To, int Index);
+
+    private sealed record Run(int StartX, int EndX, int Turn, bool Direct, int Left, int From, int To);
+
+    private sealed class Lane
+    {
+        public List<(int From, int To)> Spans { get; } = [];
+        public List<int> Routes { get; } = [];
+        public int Height { get; set; }
+    }
 }
 
 internal static class ResourceIcon

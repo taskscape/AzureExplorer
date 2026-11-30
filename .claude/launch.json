@@ -6,6 +6,12 @@
       "runtimeExecutable": "dotnet",
       "runtimeArgs": ["run", "--project", "src/Visualiser", "--no-launch-profile"],
       "port": 5164
+    },
+    {
+      "name": "demo",
+      "runtimeExecutable": "dotnet",
+      "runtimeArgs": ["run", "--project", "tests/AzureArchitecture.Tests", "--artifacts-path", "artifacts/test-visualiser", "--no-launch-profile", "--", "serve", "5165"],
+      "port": 5165
     }
   ]
 }

@@ -10,7 +10,7 @@ internal static class DiagramExport
 {
     private static readonly Dictionary<string, string> Colors = new()
     {
-        ["dependency"] = "#b7791f", ["flow"] = "#148f6b", ["reference"] = "#71839b", ["documented"] = "#7b52c7", ["access"] = "#2f6fbf"
+        ["dependency"] = "#b7791f", ["flow"] = "#148f6b", ["reference"] = "#71839b", ["documented"] = "#7b52c7", ["access"] = "#2f6fbf", ["removed"] = "#b8403f"
     };
 
     public static string Mermaid(MapLayout layout)
@@ -50,7 +50,7 @@ internal static class DiagramExport
             var path = new XElement(svg + "path", new XAttribute("d", arrow.Path), new XAttribute("fill", "none"),
                 new XAttribute("stroke", color), new XAttribute("stroke-width", 1.5),
                 new XAttribute("marker-end", $"url(#arrow-{arrow.Edge.Style})"));
-            if (arrow.Edge.Style is "documented" or "reference" or "access")
+            if (arrow.Edge.Style is "documented" or "reference" or "access" or "removed")
                 path.Add(new XAttribute("stroke-dasharray", "5 4"));
             root.Add(path);
         }
@@ -70,13 +70,17 @@ internal static class DiagramExport
         {
             root.Add(new XElement(svg + "rect", new XAttribute("x", card.Left), new XAttribute("y", card.Top),
                 new XAttribute("width", MapLayout.CardWidth), new XAttribute("height", card.Height), new XAttribute("rx", 9),
-                new XAttribute("fill", "#ffffff"), new XAttribute("stroke", card.Node.Added ? "#148f6b" : "#a9bccf")));
+                new XAttribute("fill", "#ffffff"), new XAttribute("stroke", card.Node.Mark switch
+                {
+                    NodeMark.Added => "#148f6b", NodeMark.Removed => "#b8403f", NodeMark.Changed => "#9a6512", _ => "#a9bccf"
+                }),
+                card.Node.Mark == NodeMark.Removed ? new XAttribute("stroke-dasharray", "5 4") : null));
             var name = Wrap(card.Node.Name, 30).ToArray();
             root.Add(Text(svg, card.Left + 14, card.Top + 22, name, 12, "#17283b", "start", 700));
             root.Add(Text(svg, card.Left + 14, card.Top + 24 + name.Length * 16, [card.Node.Subtitle], 10, "#52667f", "start", 400));
             root.Add(Text(svg, card.Left + 14, card.Top + card.Height - 12, [card.Node.Badge], 10, "#3d5068", "start", 400));
-            if (card.Node.Meta.Length > 0)
-                root.Add(Text(svg, card.Left + MapLayout.CardWidth - 14, card.Top + card.Height - 12, [card.Node.Meta], 10, "#24684f", "end", 600));
+            if (card.Node.Footer.Length > 0)
+                root.Add(Text(svg, card.Left + MapLayout.CardWidth - 14, card.Top + card.Height - 12, [card.Node.Footer], 10, "#24684f", "end", 600));
         }
         return new XDocument(new XDeclaration("1.0", "utf-8", null), root).ToString();
     }
@@ -101,7 +105,7 @@ internal static class DiagramExport
             new XAttribute("value", WebUtility.HtmlEncode(string.Join(" / ", arrow.Labels))),
             new XAttribute("style", "edgeStyle=orthogonalEdgeStyle;rounded=1;html=1;endArrow=block;endFill=0;labelBackgroundColor=#ffffff;" +
                 $"strokeColor={Colors[arrow.Edge.Style]};fontColor={Colors[arrow.Edge.Style]};" +
-                (arrow.Edge.Style is "documented" or "reference" or "access" ? "dashed=1;" : "")),
+                (arrow.Edge.Style is "documented" or "reference" or "access" or "removed" ? "dashed=1;" : "")),
             new XAttribute("edge", "1"), new XAttribute("parent", "1"),
             new XAttribute("source", ids[arrow.Edge.From]), new XAttribute("target", ids[arrow.Edge.To]),
             new XElement("mxGeometry", new XAttribute("relative", "1"), new XAttribute("as", "geometry")))));

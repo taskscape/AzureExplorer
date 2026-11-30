@@ -5,9 +5,10 @@ namespace AzureArchitecture.Topology;
 
 public sealed record AzureSnapshot(
     int Version, DateTimeOffset CapturedAt, SubscriptionInfo[] Subscriptions,
-    ResourceGroup[] Groups, TopologyResource[] Resources, Connection[] Connections, string[] Notices)
+    ResourceGroup[] Groups, TopologyResource[] Resources, Connection[] Connections, string[] Notices,
+    CostSummary? Costs = null)
 {
-    public const int CurrentVersion = 2;
+    public const int CurrentVersion = 3;
     public static JsonSerializerOptions Json { get; } = new(JsonSerializerDefaults.Web)
     {
         WriteIndented = true,
@@ -47,7 +48,9 @@ public sealed record AzureSnapshot(
                 Guid.TryParse(group.SubscriptionId, out _)) &&
             Connections.All(link => link is not null && link.From is not null && link.To is not null &&
                 ids.Contains(link.From) && ids.Contains(link.To) && link.Channel is not null && link.Evidence is not null) &&
-            Notices.All(notice => notice is not null);
+            Notices.All(notice => notice is not null) &&
+            (Costs is null || Costs.Resources is not null && Costs.From <= Costs.To &&
+                Costs.Resources.All(cost => cost is not null && !string.IsNullOrWhiteSpace(cost.ResourceId) && cost.Currency is not null));
     }
 }
 
@@ -60,7 +63,7 @@ public sealed record ResourceGroup(string Name, string Location, string Subscrip
 
 public sealed record TopologyResource(
     string Id, string Name, string Type, string Group, string Location,
-    string? ParentId, string? Kind, string? Sku, bool External = false, TagSet? Tags = null)
+    string? ParentId, string? Kind, string? Sku, bool External = false, TagSet? Tags = null, SettingSet? Settings = null)
 {
     [JsonIgnore] public string Service => Type.Split('/').Last();
     [JsonIgnore] public string SubscriptionId => ArmScope.SubscriptionOf(Id);
@@ -72,6 +75,11 @@ public enum EvidenceSource { Azure, Documentation }
 public sealed record Connection(
     string From, string To, ConnectionKind Kind, string Channel,
     EvidenceSource Source, string Evidence, string? Document = null);
+
+// Actual cost per resource over a period, as reported by Cost Management. Collected only when requested.
+public sealed record CostSummary(DateOnly From, DateOnly To, ResourceCost[] Resources);
+
+public sealed record ResourceCost(string ResourceId, decimal Amount, string Currency);
 
 // Resource groups and subscriptions are addressed by their ARM IDs, so equally named groups stay apart.
 public static class ArmScope

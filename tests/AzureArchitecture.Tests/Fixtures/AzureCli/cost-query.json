@@ -1,0 +1,51 @@
+{
+  "/subscriptions/11111111-1111-4111-8111-111111111111/providers/Microsoft.CostManagement/query?api-version=2023-11-01": {
+    "id": "query-page-one",
+    "properties": {
+      "nextLink": "https://management.azure.com/subscriptions/11111111-1111-4111-8111-111111111111/providers/Microsoft.CostManagement/query?api-version=2023-11-01&$skiptoken=cost-two",
+      "columns": [
+        { "name": "Cost", "type": "Number" },
+        { "name": "ResourceId", "type": "String" },
+        { "name": "Currency", "type": "String" }
+      ],
+      "rows": [
+        [41.2, "/subscriptions/11111111-1111-4111-8111-111111111111/resourcegroups/rg-northstar-commerce/providers/microsoft.web/sites/order-routing-api", "EUR"],
+        [120.5, "/subscriptions/11111111-1111-4111-8111-111111111111/resourcegroups/rg-northstar-commerce/providers/microsoft.web/serverfarms/asp-northstar-commerce", "EUR"],
+        [33.6, "/subscriptions/11111111-1111-4111-8111-111111111111/resourcegroups/rg-northstar-commerce/providers/microsoft.app/containerapps/fulfillment-worker", "EUR"],
+        [310, "/subscriptions/11111111-1111-4111-8111-111111111111/resourcegroups/rg-northstar-data/providers/microsoft.sql/servers/sql-northstar-fulfillment", "EUR"],
+        [0.5, "", "EUR"]
+      ]
+    }
+  },
+  "/subscriptions/11111111-1111-4111-8111-111111111111/providers/Microsoft.CostManagement/query?api-version=2023-11-01&$skiptoken=cost-two": {
+    "id": "query-page-two",
+    "properties": {
+      "nextLink": null,
+      "columns": [
+        { "name": "Cost", "type": "Number" },
+        { "name": "ResourceId", "type": "String" },
+        { "name": "Currency", "type": "String" }
+      ],
+      "rows": [
+        [2.05, "/subscriptions/11111111-1111-4111-8111-111111111111/resourcegroups/rg-northstar-commerce/providers/microsoft.web/sites/order-routing-api", "EUR"],
+        [9.8, "/subscriptions/11111111-1111-4111-8111-111111111111/resourcegroups/rg-northstar-messaging/providers/microsoft.servicebus/namespaces/sb-northstar-orders", "EUR"],
+        [4.15, "/subscriptions/11111111-1111-4111-8111-111111111111/resourcegroups/rg-northstar-data/providers/microsoft.storage/storageaccounts/stnorthstarevidence", "EUR"],
+        [1.1, "/subscriptions/11111111-1111-4111-8111-111111111111/resourcegroups/rg-northstar-commerce/providers/microsoft.web/sites/retired-api", "EUR"]
+      ]
+    }
+  },
+  "/subscriptions/22222222-2222-4222-8222-222222222222/providers/Microsoft.CostManagement/query?api-version=2023-11-01": {
+    "id": "shared-query",
+    "properties": {
+      "nextLink": null,
+      "columns": [
+        { "name": "PreTaxCost", "type": "Number" },
+        { "name": "ResourceId", "type": "String" },
+        { "name": "Currency", "type": "String" }
+      ],
+      "rows": [
+        [12, "/subscriptions/22222222-2222-4222-8222-222222222222/resourcegroups/rg-northstar-shared-connectivity/providers/microsoft.network/virtualnetworks/shared-transit-vnet", "EUR"]
+      ]
+    }
+  }
+}

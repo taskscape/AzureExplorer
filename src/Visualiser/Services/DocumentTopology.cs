@@ -8,9 +8,14 @@ internal sealed record DocumentEvidence(string File, string Quote);
 internal sealed record DocumentGroup(string Key, string Name, string Scope, DocumentEvidence? Evidence);
 internal sealed record DocumentResource(TopologyResource Resource, DocumentEvidence Evidence);
 
-internal sealed record DocumentTopology(DocumentGroup[] Groups, DocumentResource[] Resources, Connection[] Links)
+// An Azure resource that a document identifies by its ARM ID in a captured subscription, but that the inventory lacks.
+internal sealed record DocumentReference(string Name, string ArmId, DocumentEvidence Evidence);
+
+internal sealed record DocumentTopology(DocumentGroup[] Groups, DocumentResource[] Resources, Connection[] Links,
+    DocumentReference[]? Missing = null)
 {
-    public static DocumentTopology Empty { get; } = new([], [], []);
+    public static DocumentTopology Empty { get; } = new([], [], [], []);
+    public DocumentReference[] MissingResources => Missing ?? [];
     public static DocumentGroup Ungrouped { get; } = new("documentation:group:external", "External systems", "", null);
 
     public static DocumentTopology Merge(IEnumerable<DocumentTopology> results)
@@ -22,7 +27,8 @@ internal sealed record DocumentTopology(DocumentGroup[] Groups, DocumentResource
                 .DistinctBy(entry => entry.Resource.Id, StringComparer.OrdinalIgnoreCase).ToArray(),
             entries.SelectMany(result => result.Links).DistinctBy(link =>
                 (link.From.ToUpperInvariant(), link.To.ToUpperInvariant(), link.Kind,
-                    link.Channel.ToUpperInvariant(), link.Document, link.Evidence)).ToArray());
+                    link.Channel.ToUpperInvariant(), link.Document, link.Evidence)).ToArray(),
+            entries.SelectMany(result => result.MissingResources).DistinctBy(reference => reference.ArmId, StringComparer.OrdinalIgnoreCase).ToArray());
     }
 
     public static string GroupKey(string name, string scope) => Key("group", scope, name);

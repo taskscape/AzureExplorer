@@ -203,6 +203,7 @@
       "serverFarmId": "/subscriptions/11111111-1111-4111-8111-111111111111/resourceGroups/rg-northstar-commerce/providers/Microsoft.Web/serverfarms/asp-northstar-commerce",
       "virtualNetworkSubnetId": "/subscriptions/11111111-1111-4111-8111-111111111111/resourceGroups/rg-northstar-connectivity/providers/Microsoft.Network/virtualNetworks/vnet-northstar-commerce/subnets/snet-apps",
       "httpsOnly": true,
+      "publicNetworkAccess": "Enabled",
       "siteConfig": {
         "appSettings": [
           {
@@ -244,7 +245,11 @@
     "properties": {
       "environmentId": "/subscriptions/11111111-1111-4111-8111-111111111111/resourceGroups/rg-northstar-commerce/providers/Microsoft.App/managedEnvironments/cae-order-processing",
       "configuration": {
-        "activeRevisionsMode": "Single"
+        "activeRevisionsMode": "Single",
+        "ingress": {
+          "external": false,
+          "targetPort": 8080
+        }
       }
     },
     "identity": {
@@ -264,6 +269,7 @@
     "location": "westeurope",
     "properties": {
       "publicNetworkAccess": "Disabled",
+      "minimalTlsVersion": "1.2",
       "version": "12.0"
     },
     "tags": {
@@ -278,7 +284,12 @@
     "location": "westeurope",
     "properties": {
       "allowBlobPublicAccess": false,
-      "minimumTlsVersion": "TLS1_2"
+      "minimumTlsVersion": "TLS1_2",
+      "publicNetworkAccess": "Enabled",
+      "networkAcls": {
+        "defaultAction": "Deny",
+        "ipRules": []
+      }
     },
     "kind": "StorageV2",
     "sku": {
@@ -303,7 +314,9 @@
     "type": "Microsoft.EventHub/namespaces",
     "location": "westeurope",
     "properties": {
-      "minimumTlsVersion": "1.2"
+      "minimumTlsVersion": "1.0",
+      "publicNetworkAccess": "Enabled",
+      "disableLocalAuth": false
     },
     "sku": {
       "name": "Standard"

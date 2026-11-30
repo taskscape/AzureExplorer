@@ -1,6 +1,14 @@
 # Azure Topology
 
-Azure Topology is a local .NET 10 solution with a C# collector and a Blazor Server visualiser. The collector reads one or more Azure subscriptions through Azure CLI, using the CLI's default subscription unless you name others. The visualiser reads the collector's file, keeps a history of earlier captures and adds optional architecture documentation.
+Azure Topology is a local .NET 10 solution with a C# collector and a Blazor Server visualiser. The collector reads one or more Azure subscriptions, or every subscription below a management group, with your Azure CLI sign-in. It uses the CLI's default subscription unless you name others. The visualiser reads the collector's file, keeps a history of earlier captures and adds optional architecture documentation.
+
+Beyond the map, the visualiser answers these questions:
+
+- **What breaks if this changes?** Trace what depends on a resource, what it relies on, or its nearest neighbours.
+- **What is reachable from the internet?** The security review lists exposed resources and settings that weaken security.
+- **Does the documentation match Azure?** Documentation drift lists documented links that Azure doesn't show, Azure links nobody documented, and resources no document mentions.
+- **What changed, and when?** Compare captures, with additions, setting changes and removals marked on the charts.
+- **What does it cost?** With cost collection turned on, cards, groups and the inventory show actual cost.
 
 The solution has four projects:
 
@@ -27,9 +35,12 @@ dotnet run --project src/Collector -- --output data/snapshot.json --watch 60
 | Collector option | Default | Purpose |
 | --- | --- | --- |
 | `--subscription <id or name>` | CLI default | Subscription to capture. Repeat the option to capture several into one snapshot. |
+| `--management-group <id>` | none | Capture every enabled subscription below this management group. With `--subscription`, only the named ones among them. |
 | `--tag-keys <keys>` | See below | Comma-separated tag keys to capture, `*` for every tag, or `none` |
 | `--history <count>` | `100` | Earlier captures to keep for comparison. `0` disables the history. |
-| `--parallelism <1–16>` | `6` | Concurrent Azure CLI requests |
+| `--cost-days <0–365>` | `0` | Collect actual cost per resource for this many complete days. `0` skips cost collection. |
+| `--parallelism <1–16>` | `6` | Concurrent Azure requests |
+| `--transport <http\|cli>` | `http` | `http` calls Azure Resource Manager directly with a token from Azure CLI. `cli` starts Azure CLI for every request. |
 | `--watch <seconds>` | single capture | Repeat the capture after this pause, at least 15 seconds |
 
 Run the visualiser in another terminal. Open [Azure Topology](http://localhost:5164/).
@@ -40,11 +51,15 @@ dotnet run --project src/Visualiser --no-launch-profile
 
 The browser refreshes when the snapshot changes. The capture time is shown in the sidebar. If a later capture is unavailable or invalid, the visualiser keeps the last usable capture in memory and shows its status. The collector writes successful captures atomically and pins each collection pass to the subscriptions it resolved at the start. Snapshots written by earlier versions of the collector are upgraded when read.
 
-You can also capture from the browser. **Refresh Azure** runs the same collection with Azure CLI under the visualiser's own process account and publishes the result to the configured snapshot path. It does not send anything to OpenAI.
+You can also capture from the browser. **Refresh Azure** runs the same collection with the Azure CLI sign-in of the visualiser's own process account and publishes the result to the configured snapshot path. It does not send anything to OpenAI.
 
 ## How the collector reads Azure
 
-The collector reads each subscription's inventory with paged [Azure Resource Graph](https://learn.microsoft.com/en-us/azure/governance/resource-graph/overview) queries through `az rest`. A large inventory takes a few requests instead of one Azure CLI process per resource. Resources returned without provider properties are read individually. If Resource Graph cannot be read, the collector lists and reads every resource, and adds a capture notice. Resource Graph can lag a few minutes behind recent changes.
+The collector reads the inventory and the resource groups with paged [Azure Resource Graph](https://learn.microsoft.com/en-us/azure/governance/resource-graph/overview) queries. A large inventory takes a few requests instead of one request per resource. Resources returned without provider properties are read individually. If Resource Graph cannot be read, the collector lists the groups and every resource per subscription, reads each resource, and adds a capture notice. Resource Graph can lag a few minutes behind recent changes.
+
+By default the collector sends its requests to Azure Resource Manager over HTTPS. Azure CLI runs only to list your accounts, read the configured cloud's endpoints and get an access token for each tenant, and the token is reused until shortly before it expires. Throttled or briefly unavailable requests are retried, honouring `Retry-After`. Requests are only sent to the cloud's Resource Manager host, so a continuation link can't send the token anywhere else. `--transport cli` restores the earlier behaviour of one Azure CLI process per request.
+
+With `--management-group`, Resource Graph lists the enabled subscriptions below the group and the inventory is read at management group scope. The identity needs Reader on the management group.
 
 It then reads subscription-scope role assignments, policy assignments, budgets and diagnostic settings, and selected child collections for Azure Web, SQL, Storage, Service Bus, Event Hubs, Cosmos DB, Azure AI Services, Communication Services, Virtual Network, Front Door and Container Apps resources. Child coverage depends on the resource provider. Capture notices identify any collections that could not be read completely.
 
@@ -53,6 +68,8 @@ Relationships come from explicit ARM IDs in resource properties, known configura
 - **Managed identity access.** When a role assignment grants a managed identity a role on a resource, the map links the resource holding that identity to the resource it can access, labelled with the role name. User-assigned identities link through the identity resource. Assignments at a resource group or subscription scope have no single target and don't produce a link.
 - **Tags.** Only these tag keys are captured by default: `environment`, `env`, `application`, `app`, `workload`, `project`, `service`, `component`, `tier`, `team`, `costcenter` and `cost-center`. Tags can contain personal or commercial details, so widen the list deliberately with `--tag-keys` or `Architecture__TagKeys`.
 - **Several subscriptions.** Resource groups are kept apart by subscription, so equally named groups in different subscriptions don't merge. References into subscriptions that weren't captured appear under **External subscription**.
+- **Settings.** A short list of network and security settings is kept for each resource: public network access, the firewall's default action, HTTPS only, minimum TLS version, anonymous blob access, key-based access, container app ingress, registry admin user and approved private endpoints. Application settings, connection strings, secrets and IP addresses are never read into the snapshot.
+- **Costs.** With `--cost-days`, the collector asks [Cost Management](https://learn.microsoft.com/en-us/rest/api/cost-management/query/usage) for actual cost per resource over that many complete days. The identity needs **Cost Management Reader**. If cost data is refused, the capture continues and adds a notice.
 
 The map reflects configuration and documentation. Request traces, traffic volume, data-plane objects and application-level calls without supporting evidence require additional data sources.
 
@@ -63,11 +80,15 @@ The map reflects configuration and documentation. Request traces, traffic volume
 ./scripts/showtests.ps1 -OpenBrowser
 ```
 
-The test script builds the xUnit project, installs Playwright's headless Chromium when needed, and runs the collector, document analysis, snapshot, layout, export and browser tests. Use `-SkipBrowserInstall` with an existing Playwright Chromium installation, or `-Filter 'FullyQualifiedName~CollectorTests'` to run one test class. The first restore or browser installation can require internet access.
+The test script builds the xUnit project, installs Playwright's headless Chromium when needed, and runs the collector, transport, security, cost, document analysis, snapshot, layout, export and browser tests. Use `-SkipBrowserInstall` with an existing Playwright Chromium installation, or `-Filter 'FullyQualifiedName~CollectorTests'` to run one test class. The first restore or browser installation can require internet access.
 
-The visualiser script runs the Northstar Distribution example at [http://127.0.0.1:5165](http://127.0.0.1:5165). Use `-Port` to choose another local port or press Ctrl+C to stop the server. The example uses an isolated temporary snapshot, documentation folder, history and analysis cache. Both scripts replay synthetic Azure CLI and model responses. Azure sign-in and an OpenAI key are unnecessary.
+The visualiser script runs the Northstar Distribution example at [http://127.0.0.1:5165](http://127.0.0.1:5165). Use `-Port` to choose another local port or press Ctrl+C to stop the server. The example uses an isolated temporary snapshot, documentation folder, history and analysis cache, with 30 days of simulated cost and an earlier capture from the day before. Both scripts replay synthetic Azure CLI, Resource Manager, Cost Management and model responses. Azure sign-in and an OpenAI key are unnecessary.
+
+The same suite runs on every push and pull request in [GitHub Actions](.github/workflows/ci.yml).
 
 Start with **Overview** to see the Azure groups and on-premises sites. Open **Warsaw Fulfillment Systems** to trace Service Bus deliveries and inventory deltas in opposite directions. **Resource map** shows the documented order flow between App Service, Service Bus, Container Apps and SQL, and the managed identity access of the commerce identity and the fulfillment worker. Switch to **Azure only** to compare it with the ARM inventory, then restore **Azure + documentation** and select a node to inspect the quoted evidence. Choose **Group by → Tag: application** to see the order and fulfillment workloads. The example includes a simulated SQL elastic pool collection failure so the partial capture notice can be inspected.
+
+Select **sb-northstar-orders** on the resource map and choose **Impact** to see everything that depends on the namespace or receives its messages. Open **Security** to find the Event Hubs namespace that still allows TLS 1.0, and **Documentation drift** to see the documented order flow that Azure configuration can't confirm. **Changes** compares with the day before: an App Service plan resized, the SQL server closed to public traffic, a private endpoint added and a Redis cache deleted. Open **rg-northstar-commerce** to see the deleted cache and its removed link on the chart.
 
 The [Azure CLI fixtures](tests/AzureArchitecture.Tests/Fixtures/AzureCli) contain the accounts, groups, inventory, resource details, provider metadata, role assignments and definitions, and ARM collection responses for two subscriptions. The test replay serves the inventory as paged Resource Graph results. The [source documents](tests/AzureArchitecture.Tests/Fixtures/Documentation) cover on-premises integration, the order pipeline and recovery procedures. [Simulated analysis responses](tests/AzureArchitecture.Tests/Fixtures/document-analysis.json) supply document quotes and endpoints to the application's evidence validator.
 
@@ -76,26 +97,60 @@ The [Azure CLI fixtures](tests/AzureArchitecture.Tests/Fixtures/AzureCli) contai
 - Use the sun or moon button in the header to switch themes. The visualiser starts in dark mode and remembers your choice in the browser.
 - Select a resource group to inspect its connections. Use its open button or the sidebar to see individual resources and cross-group peers.
 - Open a resource to see its child resources and the links into and out of that composition. Open a child or an endpoint to continue exploring.
-- Use **Resource map** to show every identified resource and its directed relationships on one chart.
+- Use **Resource map** to show every identified resource and its directed relationships on one chart. Child resources such as subnets, topics and databases are folded into their parent, and their relationships are drawn from the parent card. Tick **Child resources** to show each one, or search to find one.
 - The overview shows populated Azure resource groups and groups identified in documentation. With several subscriptions, the sidebar lists the groups under each subscription.
 - **Group by** regroups the overview by a captured tag instead of by resource group. A resource without the tag takes the value of its nearest tagged parent, then of its resource group.
 - **Subscription scope** shows resources owned directly by the subscription.
-- Use **All resources** to search the full inventory, including child resources, Azure references, documented external systems and tag values.
+- Use **All resources** to search the full inventory, including child resources, Azure references, documented external systems and tag values. Select a column heading to sort, and filter by type, location, subscription or source.
+- Tick **Public only** to show only resources reachable from the internet. Cards marked **Public** are reachable. A folded parent is marked when one of its child resources is.
+- With costs collected, the summary shows the total for the period. Resource cards show the cost of the resource and its children, group cards the cost of their resources, and the inventory the cost of each resource on its own.
 - **Changes** compares the current capture with an earlier one. See [Compare captures](#compare-captures).
 
-Charts are laid out in layers. Arrows run downwards from a dependent to its dependency where the links allow, and unlinked cards follow in a compact grid. Each arrow has a relationship label. The arrow points from dependent to dependency for a dependency, from sender to receiver for a flow, from the identity holder to the accessed resource for managed identity access, and from the containing property to its target for a generic ARM reference.
+Charts are laid out in layers. Arrows run downwards from a dependent to its dependency where the links allow, and unlinked cards follow in a compact grid. Larger charts use up to eight columns, whichever fits a wide window best. Use **Fit to screen** in the chart footer to see the whole chart, hold Ctrl (or Cmd) and scroll to zoom around the pointer, and drag the background to pan. Each arrow has a relationship label. The arrow points from dependent to dependency for a dependency, from sender to receiver for a flow, from the identity holder to the accessed resource for managed identity access, and from the containing property to its target for a generic ARM reference.
 
 **Data flow only** hides everything except data flows. Generic ARM references, such as dashboard tiles and alert scopes, are hidden until you tick **ARM references**. The inspector gives the exact Azure property, the role assignment or a cited document excerpt, the resource's captured tags, and an **Open in Azure portal** link in the directory that owns the subscription.
 
 The address bar records the view, the open group or resource, the selection, the search and the filters. Bookmark or share a link to return to the same view, and use the browser's Back and Forward buttons to retrace your steps.
 
-**Export** downloads the current chart as an SVG image, a Mermaid flowchart or a draw.io diagram, laid out as on screen. In **All resources**, **Export CSV** downloads the filtered inventory. CSV cells that start with a formula character are prefixed with an apostrophe so spreadsheets don't evaluate them.
+**Export** downloads the current chart as an SVG image, a Mermaid flowchart or a draw.io diagram, laid out as on screen. In **All resources**, **Export CSV** downloads the filtered and sorted inventory, with each resource's exposure and cost. CSV cells that start with a formula character are prefixed with an apostrophe so spreadsheets don't evaluate them.
+
+## Trace impact
+
+Select a resource and choose a trace in the inspector:
+
+- **Impact** shows everything that depends on it or receives data from it, directly or through others. It answers "what is affected if this fails or changes?"
+- **Dependencies** shows everything it depends on or receives data from.
+- **Neighbourhood** shows everything connected to it in either direction, one step away by default. Use it to explore a large estate one resource at a time.
+
+A dependency arrow points at what is relied on, but a data flow points at its receiver, so Impact follows dependencies backwards and data flows forwards. The trace runs on the resource map, which contains every resource. Selecting a group on the overview traces at group level. **Depth** limits how many steps the trace follows, and the inspector lists every reached node with its distance. The trace follows the shown relationships, so **Data flow only**, **ARM references** and the documentation switch change what it can reach.
+
+## Security review
+
+**Security** classifies each resource's network exposure from the captured settings:
+
+- **Public:** public network access is enabled for all networks, external ingress is on, a public IP address is attached (directly or through a network interface), or the resource is an internet entry point such as a Front Door endpoint.
+- **Restricted:** public network access is limited by firewall rules or a network security perimeter.
+- **Private:** public network access is disabled, or ingress is internal only.
+- **Not determined:** no setting was captured. Nothing is assumed.
+
+The findings list settings that weaken security, such as plain HTTP, TLS below 1.2, anonymous blob access, a registry admin user, key-based access and managed identities holding Owner, Contributor, User Access Administrator or Role Based Access Control Administrator on a resource. IP rules, service endpoints and application-level controls aren't evaluated.
+
+## Documentation drift
+
+After documents are analysed, **Documentation drift** compares the documented architecture with the Azure configuration. Relationships are compared between whole resources in either direction, so a documented link to a Service Bus namespace is confirmed by an Azure link to one of its topics. The view lists:
+
+- documented links between Azure resources that the configuration doesn't show. Azure can't see application-level calls, so treat these as questions to check.
+- Azure data paths and identity access that no document describes, with undocumented dependencies under a fold.
+- resources whose name appears in no document, and the share of resources that are mentioned.
+- ARM IDs quoted in the documentation for a captured subscription that the inventory doesn't contain.
 
 ## Compare captures
 
 The collector and the visualiser keep each capture whose topology differs from the previous one in a `history` folder beside the snapshot. Captures that change only the capture time or notices aren't kept again. The newest 100 are kept by default. Change the limit with the collector's `--history` option and the visualiser's `Architecture__HistoryLimit` setting.
 
-Open **Changes** to compare the current capture with the most recent earlier capture whose topology differs, or choose another capture from **Compare with**. The comparison lists resources added, removed or changed (location, SKU, kind or tags), and Azure relationships added or removed. While a comparison is selected, resources added since that capture are marked **New** on every chart.
+Open **Changes** to compare the current capture with the most recent earlier capture whose topology differs, or choose another capture from **Compare with** or the timeline. The comparison lists resources added, removed or changed (location, SKU, kind, tags or captured settings, such as public network access), and Azure relationships added or removed. The **Capture timeline** lists the newest 30 archived captures with what changed in each.
+
+While a comparison is selected, charts mark resources added since that capture as **New** and changed resources as **Changed**. Removed resources appear as dashed cards marked **Removed**, with their removed links, on the resource map, group charts and resource charts.
 
 ## Analyse documentation
 
@@ -115,7 +170,7 @@ Documents can identify named groups and systems in other subscriptions, on-premi
 
 The inspector shows the source document and a verbatim quote for discovered groups, systems and links. If analysis fails, the Azure map stays usable and the visualiser reports the failure.
 
-The visualiser saves each extraction result in an `analysis-cache` folder beside the snapshot, keyed by a hash of the endpoint and the complete request. Unchanged documents reuse saved results without another API call, including after a restart. A change to a document, the matching Azure inventory, the endpoint, the model or the extraction prompt sends a new request. Delete the folder to force a fresh analysis. The folder holds quotes from your documents, so protect it as you would the documentation.
+Documents are analysed three at a time. Set `OpenAI__Parallelism` between 1 and 8 to change this. The visualiser saves each extraction result in an `analysis-cache` folder beside the snapshot, keyed by a hash of the endpoint and the complete request. Unchanged documents reuse saved results without another API call, including after a restart. A change to a document, the matching Azure inventory, the endpoint, the model or the extraction prompt sends a new request. Delete the folder to force a fresh analysis. The folder holds quotes from your documents, so protect it as you would the documentation.
 
 Switch between **Azure only** and **Azure + documentation** to hide or show the documented groups, resources and links.
 
@@ -132,12 +187,16 @@ Settings can be overridden with environment variables or standard ASP.NET Core c
 | `Architecture__AnalysisCachePath` | `analysis-cache` beside the snapshot | Saved document analysis results |
 | `Architecture__HistoryLimit` | `100` | Earlier captures kept in `history` beside the snapshot. `0` disables the history. |
 | `Architecture__Subscriptions` | CLI default | Comma-separated subscription IDs or names for **Refresh Azure** |
+| `Architecture__ManagementGroup` | none | Management group whose subscriptions **Refresh Azure** captures |
 | `Architecture__TagKeys` | See [How the collector reads Azure](#how-the-collector-reads-azure) | Tag keys captured by **Refresh Azure**, `*` or `none` |
-| `Architecture__RefreshSeconds` | `3` | Local file polling interval in seconds |
+| `Architecture__CostDays` | `0` | Days of actual cost collected by **Refresh Azure**. `0` skips cost collection. |
+| `Architecture__Transport` | `http` | `cli` makes **Refresh Azure** start Azure CLI for every request |
+| `Architecture__RefreshSeconds` | `3` | Interval in seconds for checking the snapshot and documentation files for changes. Open pages update as soon as a change is read. |
 | `Architecture__AutoAnalyse` | `false` | Analyse changed input without a button click |
 | `OpenAI__Endpoint` | `https://api.openai.com/v1` | Responses API base address |
 | `OpenAI__Authentication` | `ApiKey` | `AzureCli` to sign in to Azure OpenAI with Microsoft Entra ID |
 | `OpenAI__Model` | `gpt-4.1-mini` | Model, or Azure deployment name, with Structured Outputs support |
+| `OpenAI__Parallelism` | `3` | Documents analysed at the same time, from 1 to 8 |
 | `ASPNETCORE_URLS` | `http://localhost:5164` | Local visualiser binding |
 
 The app uses local access by default. If you deploy it for other users, put it behind authentication and HTTPS before serving subscription topology.

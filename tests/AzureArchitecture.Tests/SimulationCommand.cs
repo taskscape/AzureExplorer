@@ -16,7 +16,7 @@ internal static class SimulationCommand
         if (args is ["serve", var portText, ..] && int.TryParse(portText, out var port) && port is >= 1 and <= 65535 &&
             (args.Length == 2 || args is [_, _, "--open-browser"]))
         {
-            await using var host = await SimulationHost.StartAsync(port, CancellationToken.None);
+            await using var host = await SimulationHost.StartAsync(port, CancellationToken.None, seedHistory: true);
             Console.WriteLine($"Northstar simulated Azure and document topology is ready at {host.Address}");
             Console.WriteLine("Press Ctrl+C to stop the visualiser.");
             if (args.Length == 3)

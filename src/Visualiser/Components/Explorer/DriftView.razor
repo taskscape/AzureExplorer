@@ -1,0 +1,127 @@
+@* Where the documentation and the captured Azure configuration disagree. *@
+@{ var drift = Index.Drift; }
+<div class="changes drift">
+    @if (Index.State.Documents.Length == 0)
+    {
+        <div class="empty-map"><Icon Name="file" Size="28" /><h2>No documentation to compare</h2><p>Add architecture documents to the documentation folder and analyse them.</p></div>
+    }
+    else if (!drift.Analysed)
+    {
+        <div class="empty-map"><Icon Name="spark" Size="28" /><h2>Analyse the documents first</h2><p>The comparison uses the relationships extracted from the documentation.</p></div>
+    }
+    else
+    {
+        <div class="change-summary" aria-label="Drift summary">
+            <span class="chip added">@drift.Confirmed.Length confirmed by Azure</span>
+            <span class="chip removed">@drift.Unconfirmed.Length without Azure evidence</span>
+            <span class="chip changed">@(drift.UndocumentedFlows.Length) undocumented data path(s) and access</span>
+            <span class="chip">@drift.Coverage% of resources mentioned</span>
+            @if (drift.OutsideAzure > 0)
+            {
+                <span class="change-baseline">@drift.OutsideAzure documented link(s) reach systems outside Azure</span>
+            }
+        </div>
+        <p class="inspector-hint">Relationships are compared between whole resources in either direction. Azure configuration cannot show application-level calls, so a documented link without Azure evidence is a question to check, not necessarily an error.</p>
+
+        @if (drift.Unconfirmed.Length > 0)
+        {
+            <h3 class="changes-heading">Documented without Azure evidence</h3>
+            <table class="inventory-table changes-table" aria-label="Documented without Azure evidence">
+                <tbody>
+                @foreach (var entry in drift.Unconfirmed)
+                {
+                    <tr>
+                        <td><span class="relation-type documented">@Labels.Kind(entry.Documented)</span></td>
+                        <td>@entry.Documented.Channel</td>
+                        <td>@Endpoint(entry.Documented.From) → @Endpoint(entry.Documented.To)</td>
+                        <td class="tag-cell" title="@entry.Documented.Evidence">@entry.Documented.Document</td>
+                    </tr>
+                }
+                </tbody>
+            </table>
+        }
+        @if (drift.UndocumentedFlows.Length > 0)
+        {
+            <h3 class="changes-heading">Azure data paths and access missing from the documentation</h3>
+            <table class="inventory-table changes-table" aria-label="Undocumented Azure relationships">
+                <tbody>
+                @foreach (var link in drift.UndocumentedFlows)
+                {
+                    <tr><td><span class="relation-type @Labels.RelationClass(link)">@Labels.Kind(link)</span></td><td>@link.Channel</td><td>@Endpoint(link.From) → @Endpoint(link.To)</td></tr>
+                }
+                </tbody>
+            </table>
+        }
+        @if (drift.Missing.Length > 0)
+        {
+            <h3 class="changes-heading">Documented Azure resources not in the inventory</h3>
+            <table class="inventory-table changes-table" aria-label="Documented resources missing from Azure">
+                <tbody>
+                @foreach (var missing in drift.Missing)
+                {
+                    <tr><td>@missing.Name</td><td class="tag-cell">@missing.ArmId</td><td class="tag-cell" title="@missing.Evidence.Quote">@missing.Evidence.File</td></tr>
+                }
+                </tbody>
+            </table>
+        }
+        @if (drift.Unmentioned.Length > 0)
+        {
+            <h3 class="changes-heading">Resources not mentioned in the documentation</h3>
+            <table class="inventory-table changes-table" aria-label="Resources not mentioned in the documentation">
+                <tbody>
+                @foreach (var resource in drift.Unmentioned)
+                {
+                    <tr><td><button @onclick="() => Navigator.OpenResource(resource.Id)"><Icon Name="@ResourceIcon.For(resource.Type)" /> @resource.Name</button></td><td>@resource.Type</td><td>@resource.Group</td></tr>
+                }
+                </tbody>
+            </table>
+        }
+        @if (drift.Confirmed.Length > 0)
+        {
+            <details class="drift-details">
+                <summary>@drift.Confirmed.Length documented relationship(s) confirmed by Azure configuration</summary>
+                <table class="inventory-table changes-table" aria-label="Confirmed relationships">
+                    <tbody>
+                    @foreach (var entry in drift.Confirmed)
+                    {
+                        <tr><td>@entry.Documented.Channel</td><td>@Endpoint(entry.Documented.From) → @Endpoint(entry.Documented.To)</td><td class="tag-cell">@Labels.Kind(entry.Azure!): @entry.Azure!.Channel</td></tr>
+                    }
+                    </tbody>
+                </table>
+            </details>
+        }
+        @if (drift.UndocumentedDependencies.Length > 0)
+        {
+            <details class="drift-details">
+                <summary>@drift.UndocumentedDependencies.Length Azure dependencies the documentation does not describe</summary>
+                <table class="inventory-table changes-table" aria-label="Undocumented Azure dependencies">
+                    <tbody>
+                    @foreach (var link in drift.UndocumentedDependencies)
+                    {
+                        <tr><td>@link.Channel</td><td>@Endpoint(link.From) → @Endpoint(link.To)</td></tr>
+                    }
+                    </tbody>
+                </table>
+            </details>
+        }
+    }
+</div>
+
+@code {
+    [CascadingParameter] private ExplorerModel Model { get; set; } = null!;
+    [CascadingParameter] private ExplorerNavigator Navigator { get; set; } = null!;
+
+    private TopologyIndex Index => Model.Index;
+
+    private RenderFragment Endpoint(string id) => __builder =>
+    {
+        if (Index.Find(id) is { } resource)
+        {
+            <button @onclick="() => Navigator.OpenResource(resource.Id)">@resource.Name</button>
+        }
+        else
+        {
+            <span>@Index.Name(id)</span>
+        }
+    };
+}

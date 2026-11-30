@@ -1,0 +1,282 @@
+using System.Collections.Concurrent;
+using System.Globalization;
+using System.Net;
+using System.Net.Http.Headers;
+using System.Text;
+using System.Text.Json;
+using AzureArchitecture.Topology;
+
+namespace AzureArchitecture.Collector;
+
+// Answers the collector's requests over HTTPS against Azure Resource Manager instead of starting an Azure CLI
+// process for each one. Azure CLI is still used, once per capture or token lifetime, to list the signed-in
+// accounts, read the configured cloud's endpoints and obtain an access token for each tenant. Requests are
+// only ever sent to the cloud's Resource Manager host, so a continuation link cannot redirect a token elsewhere.
+public sealed class AzureRestTransport : IDisposable
+{
+    private const string ArmVersion = "2021-04-01";
+    private const int Attempts = 4;
+    private static readonly StringComparer Ids = StringComparer.OrdinalIgnoreCase;
+    private readonly HttpClient client;
+    private readonly ReadAzureCli cli;
+    private readonly SemaphoreSlim tokenGate = new(1);
+    private readonly SemaphoreSlim cloudGate = new(1);
+    private readonly ConcurrentDictionary<string, string> tenants = new(Ids);
+    private readonly ConcurrentDictionary<string, Lazy<Task<Dictionary<string, string>>>> versions = new(Ids);
+    private readonly Dictionary<string, (string Token, DateTimeOffset Expires)> tokens = new(Ids);
+    private (Uri ResourceManager, string Audience)? cloud;
+
+    public AzureRestTransport(HttpMessageHandler? handler = null, ReadAzureCli? cli = null)
+    {
+        client = handler is null ? new HttpClient() : new HttpClient(handler, disposeHandler: false);
+        client.Timeout = TimeSpan.FromSeconds(100);
+        var azureCli = new Lazy<AzureCli>(() => new AzureCli());
+        this.cli = cli ?? ((token, arguments) => azureCli.Value.ReadAsync(token, arguments));
+    }
+
+    // The longest pause honoured from a Retry-After header before a throttled request is sent again.
+    public TimeSpan MaxRetryDelay { get; init; } = TimeSpan.FromSeconds(30);
+
+    public async Task<JsonElement> ReadAsync(CancellationToken cancellationToken, params string[] arguments)
+    {
+        if (arguments is ["account", "list", ..])
+        {
+            var accounts = await cli(cancellationToken, arguments);
+            if (accounts.ValueKind == JsonValueKind.Array)
+            {
+                foreach (var account in accounts.EnumerateArray())
+                {
+                    if (Text(account, "id") is { Length: > 0 } id && Text(account, "tenantId") is { Length: > 0 } tenant)
+                        tenants[id] = tenant;
+                }
+            }
+            return accounts;
+        }
+
+        if (arguments is not [.., "--subscription", var subscription] || !Guid.TryParse(subscription, out _))
+            throw new InvalidOperationException("Azure requests must be pinned to a subscription.");
+        var scope = "/subscriptions/" + Uri.EscapeDataString(subscription);
+        return arguments[..^2] switch
+        {
+            ["rest", "--method", var method, "--url", var url] => await SendAsync(method, url, null, subscription, cancellationToken),
+            ["rest", "--method", var method, "--url", var url, "--body", var body] => await SendAsync(method, url, body, subscription, cancellationToken),
+            ["group", "list"] => await ListAsync($"{scope}/resourcegroups?api-version={ArmVersion}", subscription, cancellationToken),
+            ["resource", "list"] => await ListAsync($"{scope}/resources?api-version={ArmVersion}", subscription, cancellationToken),
+            ["provider", "show", "--namespace", var provider] =>
+                await SendAsync("get", $"{scope}/providers/{Uri.EscapeDataString(provider)}?api-version={ArmVersion}", null, subscription,
+                    cancellationToken),
+            ["resource", "show", "--ids", var id] => await ShowAsync(id, subscription, cancellationToken),
+            var other => throw new InvalidOperationException($"Unsupported Azure request: {string.Join(' ', other.Take(2))}.")
+        };
+    }
+
+    public void Dispose()
+    {
+        client.Dispose();
+        tokenGate.Dispose();
+        cloudGate.Dispose();
+    }
+
+    // Reads one resource with the newest stable API version its provider advertises.
+    private async Task<JsonElement> ShowAsync(string id, string subscription, CancellationToken cancellationToken)
+    {
+        if (!ArmId.TryParse(id, out var resource))
+            throw new InvalidOperationException("Unsupported Azure resource ID.");
+        var provider = resource.Type.Split('/')[0];
+        var available = await versions.GetOrAdd(provider, key => new Lazy<Task<Dictionary<string, string>>>(
+            () => ReadVersionsAsync(key, subscription, cancellationToken))).Value;
+        if (!available.TryGetValue(resource.Type[(provider.Length + 1)..], out var version))
+            throw new InvalidOperationException($"No API version available for {resource.Type}.");
+        var path = string.Join('/', resource.Id.Split('/').Select(Uri.EscapeDataString));
+        return await SendAsync("get", $"{path}?api-version={Uri.EscapeDataString(version)}", null, subscription, cancellationToken);
+    }
+
+    private async Task<Dictionary<string, string>> ReadVersionsAsync(string provider, string subscription, CancellationToken cancellationToken)
+    {
+        var metadata = await SendAsync("get",
+            $"/subscriptions/{Uri.EscapeDataString(subscription)}/providers/{Uri.EscapeDataString(provider)}?api-version={ArmVersion}",
+            null, subscription, cancellationToken);
+        var result = new Dictionary<string, string>(Ids);
+        if (Value(metadata, "resourceTypes") is not { ValueKind: JsonValueKind.Array } types)
+            return result;
+        foreach (var type in types.EnumerateArray())
+        {
+            var all = Value(type, "apiVersions") is { ValueKind: JsonValueKind.Array } list
+                ? list.EnumerateArray().Select(item => item.GetString() ?? "").Where(item => item.Length > 0)
+                    .OrderDescending(StringComparer.Ordinal).ToArray()
+                : [];
+            if ((all.FirstOrDefault(item => item.Length == 10) ?? all.FirstOrDefault()) is { } version && Text(type, "resourceType") is { } name)
+                result[name] = version;
+        }
+        return result;
+    }
+
+    // Lists a paged ARM collection and returns its items as one array, as Azure CLI does.
+    private async Task<JsonElement> ListAsync(string path, string subscription, CancellationToken cancellationToken)
+    {
+        var items = new List<JsonElement>();
+        var seen = new HashSet<string>(StringComparer.Ordinal);
+        string? next = path;
+        while (next is not null)
+        {
+            if (!seen.Add(next))
+                throw new InvalidOperationException("Repeated ARM continuation URL.");
+            var page = await SendAsync("get", next, null, subscription, cancellationToken);
+            if (Value(page, "value") is not { ValueKind: JsonValueKind.Array } values)
+                throw new InvalidOperationException("Unexpected ARM collection response.");
+            items.AddRange(values.EnumerateArray());
+            next = Text(page, "nextLink") is { Length: > 0 } link ? link : null;
+        }
+        return JsonSerializer.SerializeToElement(items);
+    }
+
+    private async Task<JsonElement> SendAsync(string method, string url, string? body, string subscription, CancellationToken cancellationToken)
+    {
+        var (manager, audience) = await CloudAsync(cancellationToken);
+        var target = Uri.TryCreate(url, UriKind.Absolute, out var absolute) && absolute.Scheme is "https" or "http"
+            ? absolute : new Uri(manager, url);
+        if (target.Scheme != Uri.UriSchemeHttps || !target.Host.Equals(manager.Host, StringComparison.OrdinalIgnoreCase) ||
+            target.Port != manager.Port)
+            throw new InvalidOperationException("Refused a request outside Azure Resource Manager.");
+        var describe = $"{method.ToUpperInvariant()} {target.AbsolutePath}";
+
+        var refreshed = false;
+        for (var attempt = 1; ; attempt++)
+        {
+            using var request = new HttpRequestMessage(new HttpMethod(method.ToUpperInvariant()), target);
+            request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", await TokenAsync(subscription, audience, cancellationToken));
+            if (body is not null)
+                request.Content = new StringContent(body, Encoding.UTF8, "application/json");
+
+            HttpResponseMessage response;
+            try
+            {
+                response = await client.SendAsync(request, HttpCompletionOption.ResponseContentRead, cancellationToken);
+            }
+            catch (Exception error) when (error is HttpRequestException ||
+                error is TaskCanceledException && !cancellationToken.IsCancellationRequested)
+            {
+                if (attempt < Attempts)
+                {
+                    await Task.Delay(Backoff(attempt), cancellationToken);
+                    continue;
+                }
+                throw new InvalidOperationException($"Azure Resource Manager could not be reached for {describe}.", error);
+            }
+
+            using (response)
+            {
+                var status = (int)response.StatusCode;
+                if (response.StatusCode == HttpStatusCode.Unauthorized && !refreshed)
+                {
+                    // The cached token may have been revoked or expired early. Request a new one once.
+                    refreshed = true;
+                    await ForgetTokenAsync(subscription, cancellationToken);
+                    attempt--;
+                    continue;
+                }
+                if (status is 429 or 500 or 502 or 503 or 504 && attempt < Attempts)
+                {
+                    var delay = response.Headers.RetryAfter?.Delta ??
+                        (response.Headers.RetryAfter?.Date is { } date ? date - DateTimeOffset.UtcNow : Backoff(attempt));
+                    await Task.Delay(delay < TimeSpan.Zero ? TimeSpan.Zero : delay > MaxRetryDelay ? MaxRetryDelay : delay, cancellationToken);
+                    continue;
+                }
+                if (!response.IsSuccessStatusCode)
+                    throw new InvalidOperationException($"Azure Resource Manager returned HTTP {status} for {describe}.");
+
+                var text = await response.Content.ReadAsStringAsync(cancellationToken);
+                if (string.IsNullOrWhiteSpace(text))
+                    return JsonSerializer.SerializeToElement(new { });
+                try
+                {
+                    using var document = JsonDocument.Parse(text, new JsonDocumentOptions { MaxDepth = 128 });
+                    return document.RootElement.Clone();
+                }
+                catch (JsonException)
+                {
+                    throw new InvalidOperationException($"Azure Resource Manager returned invalid JSON for {describe}.");
+                }
+            }
+        }
+    }
+
+    private TimeSpan Backoff(int attempt) => TimeSpan.FromMilliseconds(Math.Min(MaxRetryDelay.TotalMilliseconds, 500 * Math.Pow(2, attempt - 1)));
+
+    private async Task<(Uri ResourceManager, string Audience)> CloudAsync(CancellationToken cancellationToken)
+    {
+        if (cloud is { } known)
+            return known;
+        await cloudGate.WaitAsync(cancellationToken);
+        try
+        {
+            if (cloud is { } loaded)
+                return loaded;
+            var result = await cli(cancellationToken, "cloud", "show");
+            var endpoints = Value(result, "endpoints");
+            if (!Uri.TryCreate(Text(endpoints, "resourceManager"), UriKind.Absolute, out var manager) || manager.Scheme != Uri.UriSchemeHttps ||
+                Text(endpoints, "activeDirectoryResourceId") is not { Length: > 0 } audience)
+                throw new InvalidOperationException("Azure CLI did not report the cloud's Resource Manager endpoint.");
+            cloud = (manager, audience);
+            return cloud.Value;
+        }
+        finally
+        {
+            cloudGate.Release();
+        }
+    }
+
+    private string TokenKey(string subscription) => tenants.TryGetValue(subscription, out var tenant) ? tenant : "subscription:" + subscription;
+
+    private async Task<string> TokenAsync(string subscription, string audience, CancellationToken cancellationToken)
+    {
+        var key = TokenKey(subscription);
+        await tokenGate.WaitAsync(cancellationToken);
+        try
+        {
+            if (tokens.TryGetValue(key, out var cached) && cached.Expires > DateTimeOffset.UtcNow.AddMinutes(5))
+                return cached.Token;
+            var result = await cli(cancellationToken, "account", "get-access-token", "--resource", audience,
+                tenants.TryGetValue(subscription, out var tenant) ? "--tenant" : "--subscription", tenant ?? subscription);
+            if (Text(result, "accessToken") is not { Length: > 0 } token)
+                throw new InvalidOperationException("Azure CLI returned no access token. Run az login.");
+            tokens[key] = (token, Expiry(result));
+            return token;
+        }
+        finally
+        {
+            tokenGate.Release();
+        }
+    }
+
+    private async Task ForgetTokenAsync(string subscription, CancellationToken cancellationToken)
+    {
+        await tokenGate.WaitAsync(cancellationToken);
+        try
+        {
+            tokens.Remove(TokenKey(subscription));
+        }
+        finally
+        {
+            tokenGate.Release();
+        }
+    }
+
+    private static DateTimeOffset Expiry(JsonElement result)
+    {
+        var expires = Value(result, "expires_on");
+        long seconds = 0;
+        if (expires.ValueKind == JsonValueKind.Number && expires.TryGetInt64(out seconds) ||
+            expires.ValueKind == JsonValueKind.String && long.TryParse(expires.GetString(), NumberStyles.None, CultureInfo.InvariantCulture, out seconds))
+            return DateTimeOffset.FromUnixTimeSeconds(seconds);
+        // Older Azure CLI versions report only a local time.
+        return DateTime.TryParse(Text(result, "expiresOn"), CultureInfo.InvariantCulture, DateTimeStyles.AssumeLocal, out var local)
+            ? new DateTimeOffset(local) : DateTimeOffset.UtcNow.AddMinutes(30);
+    }
+
+    private static JsonElement Value(JsonElement item, string property) =>
+        item.ValueKind == JsonValueKind.Object && item.TryGetProperty(property, out var value) ? value : default;
+
+    private static string? Text(JsonElement item, string property) =>
+        Value(item, property) is { ValueKind: JsonValueKind.String } value ? value.GetString() : null;
+}
