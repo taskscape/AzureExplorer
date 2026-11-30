@@ -36,14 +36,17 @@ public sealed record SnapshotDiff(
             .Select(resource => new ResourceChange(before[resource.Id], resource, Fields(before[resource.Id], resource)))
             .Where(change => change.Fields.Length > 0);
 
-        var beforeLinks = baseline.Connections.ToLookup(LinkKey);
-        var afterLinks = current.Connections.ToLookup(LinkKey);
+        // Observed calls come and go with traffic, so only configured and documented links are compared.
+        var beforeConfigured = baseline.Connections.Where(link => link.Source != EvidenceSource.Telemetry).ToArray();
+        var afterConfigured = current.Connections.Where(link => link.Source != EvidenceSource.Telemetry).ToArray();
+        var beforeLinks = beforeConfigured.ToLookup(LinkKey);
+        var afterLinks = afterConfigured.ToLookup(LinkKey);
         return new SnapshotDiff(
             Sort(after.Values.Where(resource => !before.ContainsKey(resource.Id))),
             Sort(before.Values.Where(resource => !after.ContainsKey(resource.Id))),
             changed.OrderBy(change => change.After.Name, Ids).ThenBy(change => change.After.Id, Ids).ToArray(),
-            current.Connections.Where(link => !beforeLinks.Contains(LinkKey(link))).DistinctBy(LinkKey).ToArray(),
-            baseline.Connections.Where(link => !afterLinks.Contains(LinkKey(link))).DistinctBy(LinkKey).ToArray());
+            afterConfigured.Where(link => !beforeLinks.Contains(LinkKey(link))).DistinctBy(LinkKey).ToArray(),
+            beforeConfigured.Where(link => !afterLinks.Contains(LinkKey(link))).DistinctBy(LinkKey).ToArray());
     }
 
     private static TopologyResource[] Sort(IEnumerable<TopologyResource> resources) =>

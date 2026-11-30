@@ -15,6 +15,7 @@
     --dependency: #f2c78a;
     --flow: #63dcb3;
     --documented: #c2a3fd;
+    --observed: #5fd4e8;
     --edge-opacity: .76;
     --brand-background: #173831;
     --brand-border: #265548;
@@ -112,6 +113,7 @@
     --dependency: #875117;
     --flow: #19704e;
     --documented: #6f479f;
+    --observed: #0f7c8c;
     --edge-opacity: .92;
     --brand-background: #e0f2eb;
     --brand-border: #a6d3c3;
@@ -316,6 +318,8 @@ h1, h2, h3, p { margin: 0; }
 .dependency { color: var(--dependency); }
 .flow { color: var(--flow); }
 .documented { color: var(--documented); }
+.observed { color: var(--observed); }
+.edge.observed { stroke-width: 1.9; }
 .edge { fill: none; stroke: currentColor; stroke-width: 1.45; opacity: var(--edge-opacity); stroke-linecap: round; stroke-linejoin: round; }
 .edge.documented, .edge.reference { stroke-dasharray: 5 4; }
 .edge.emphasized { opacity: 1; stroke-width: 2.3; }
@@ -491,7 +495,7 @@ a.detail-action { text-decoration: none; }
 .resilience.notzoneredundant { color: var(--removed); }
 .resilience.singlezone { color: var(--changed); }
 .resilience.zoneredundant { color: var(--added); }
-.resilience.unknown { color: var(--muted); }
+.resilience.unknown, .resilience.notapplicable { color: var(--muted); }
 .trace-picker { margin-bottom: 8px; }
 .trace-controls { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin-bottom: 8px; font-size: 11px; }
 .trace-list { list-style: none; padding: 0; margin: 6px 0 0; max-height: 260px; overflow: auto; }

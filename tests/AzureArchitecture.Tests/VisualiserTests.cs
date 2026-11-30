@@ -78,7 +78,7 @@ public sealed class VisualiserTests(BrowserFixture fixture) : IClassFixture<Brow
     {
         await Expect(page.GetByRole(AriaRole.Heading, new() { Name = "Azure topology", Exact = true })).ToBeVisibleAsync();
         var metrics = page.Locator(".metrics");
-        await Expect(metrics.Locator(".metric").Filter(new() { HasText = "Relationships" })).ToContainTextAsync("45");
+        await Expect(metrics.Locator(".metric").Filter(new() { HasText = "Relationships" })).ToContainTextAsync("48");
         await Expect(metrics.Locator(".metric").Filter(new() { HasText = "Source documents" })).ToContainTextAsync("3");
         await Expect(Node("rg-northstar-messaging")).ToBeVisibleAsync();
         await Expect(Node("Warsaw Fulfillment Systems")).ToContainTextAsync("on-premises Warsaw DC");
@@ -112,23 +112,31 @@ public sealed class VisualiserTests(BrowserFixture fixture) : IClassFixture<Brow
         await Expect(page.GetByText("Role and policy assignments, budgets and diagnostic settings are hidden.", new() { Exact = false })).ToBeVisibleAsync();
         await Expect(Chart.Locator(".map-node")).ToHaveCountAsync(63);
         await Expect(Node("require-private-data")).ToHaveCountAsync(0);
-        await Expect(Chart.Locator("path.edge")).ToHaveCountAsync(37);
+        await Expect(Chart.Locator("path.edge")).ToHaveCountAsync(40);
         await page.GetByRole(AriaRole.Checkbox, new() { Name = "Governance" }).CheckAsync();
         await Expect(page).ToHaveURLAsync(new Regex(@"[?&]gov=true"));
         await Expect(Chart.Locator(".map-node")).ToHaveCountAsync(69);
         await Expect(Node("require-private-data")).ToBeVisibleAsync();
         // Generic ARM references are hidden until requested.
-        await Expect(Chart.Locator("path.edge")).ToHaveCountAsync(41);
+        await Expect(Chart.Locator("path.edge")).ToHaveCountAsync(44);
         var reference = Edge("ARM reference", "order-routing-origin", "order-routing-api");
         await Expect(reference).ToHaveCountAsync(0);
         await page.GetByRole(AriaRole.Checkbox, new() { Name = "ARM references" }).CheckAsync();
-        await Expect(Chart.Locator("path.edge")).ToHaveCountAsync(45);
+        await Expect(Chart.Locator("path.edge")).ToHaveCountAsync(48);
         await Expect(page).ToHaveURLAsync(new Regex(@"[?&]refs=true"));
         await Expect(Edge("Configured data path", "appi-order-routing", "law-northstar-operations"))
             .ToHaveTextAsync("Application telemetry → Log Analytics");
         await Expect(Edge("Azure dependency", "order-routing-api", "asp-northstar-commerce")).ToHaveTextAsync("App Service hosting");
         await Expect(Edge("Managed identity access", "id-northstar-commerce", "stnorthstarevidence")).ToHaveTextAsync("Storage Blob Data Contributor");
         await Expect(Edge("Managed identity access", "fulfillment-worker", "sb-northstar-orders")).ToHaveTextAsync("Azure Service Bus Data Receiver");
+        // Calls Application Insights observed are drawn with their count, and the inspector names where they come from.
+        await Expect(Edge("Observed calls", "fulfillment-worker", "fulfillment-db")).ToContainTextAsync("SQL calls · 96");
+        await Expect(page.Locator(".legend")).ToContainTextAsync("Observed calls");
+        await Node("fulfillment-worker").ClickAsync();
+        var relation = Inspector.Locator("details.relation").Filter(new() { HasText = "SQL calls" });
+        await relation.Locator("summary").ClickAsync();
+        await Expect(relation).ToContainTextAsync("Application Insights, 7 days to");
+        await Expect(relation).ToContainTextAsync("3 failed");
         await Expect(reference).ToHaveTextAsync("ARM resource reference");
         await Expect(Edge("Documented flow", "fulfillment-worker", "fulfillment-db")).ToHaveTextAsync("Committed fulfillment records");
 
@@ -449,13 +457,15 @@ public sealed class VisualiserTests(BrowserFixture fixture) : IClassFixture<Brow
         await Expect(Chart.Locator(".map-node.trace-root")).ToContainTextAsync("sb-northstar-orders");
         await Expect(Node("fulfillment-worker")).ToBeVisibleAsync();
         await Expect(Node("Warehouse Bridge")).ToBeVisibleAsync();
+        // The API that sends orders can't deliver them while the namespace is down.
+        await Expect(Node("order-routing-api")).ToBeVisibleAsync();
         // The App Service plan hosts an app that uses the namespace, but nothing about the plan depends on it.
         await Expect(Node("asp-northstar-commerce")).ToHaveCountAsync(0);
-        await Expect(Inspector).ToContainTextAsync("depend on it or receive its data");
+        await Expect(Inspector).ToContainTextAsync("rely on it: they depend on it, send it data or receive its data");
 
         await Inspector.GetByRole(AriaRole.Combobox, new() { Name = "Trace depth" }).SelectOptionAsync("1");
         await Expect(page).ToHaveURLAsync(new Regex(@"[?&]depth=1"));
-        await Expect(Chart.Locator(".map-node")).ToHaveCountAsync(3);
+        await Expect(Chart.Locator(".map-node")).ToHaveCountAsync(4);
         await trace.GetByRole(AriaRole.Button, new() { Name = "Dependencies", Exact = true }).ClickAsync();
         await Expect(page).ToHaveURLAsync(new Regex(@"[?&]trace=dependencies"));
         await Expect(Node("order-routing-api")).ToBeVisibleAsync();
@@ -505,10 +515,16 @@ public sealed class VisualiserTests(BrowserFixture fixture) : IClassFixture<Brow
         await Sidebar.GetByRole(AriaRole.Button, new() { Name = "Documentation drift" }).ClickAsync();
         await Expect(page.GetByRole(AriaRole.Heading, new() { Name = "Documentation drift", Exact = true })).ToBeVisibleAsync();
         var summary = page.GetByLabel("Drift summary");
-        await Expect(summary).ToContainTextAsync("2 confirmed by Azure");
-        await Expect(summary).ToContainTextAsync("4 without Azure evidence");
+        // Application Insights confirms the three application-level calls that Azure configuration can't show.
+        await Expect(summary).ToContainTextAsync("5 confirmed by Azure");
+        await Expect(summary).ToContainTextAsync("1 without Azure evidence");
         var unconfirmed = page.GetByRole(AriaRole.Table, new() { Name = "Documented without Azure evidence" });
-        await Expect(unconfirmed.Locator("tr").Filter(new() { HasText = "Validated orders" })).ToContainTextAsync("order-routing-api → order-intake");
+        await Expect(unconfirmed.Locator("tr").Filter(new() { HasText = "Standby warehouse route" }))
+            .ToContainTextAsync("vgw-northstar-hub → shared-transit-vnet");
+        await page.GetByText("documented relationship(s) confirmed by Azure").ClickAsync();
+        var confirmed = page.GetByRole(AriaRole.Table, new() { Name = "Confirmed relationships" });
+        await Expect(confirmed.Locator("tr").Filter(new() { HasText = "Validated orders" })).ToContainTextAsync("Observed calls: Azure Service Bus calls");
+        await Expect(confirmed.Locator("tr").Filter(new() { HasText = "Committed fulfillment records" })).ToContainTextAsync("Observed calls: SQL calls");
         var unmentioned = page.GetByRole(AriaRole.Table, new() { Name = "Resources not mentioned in the documentation" });
         await Expect(unmentioned).ToContainTextAsync("asp-northstar-commerce");
         await Expect(unmentioned).Not.ToContainTextAsync("order-routing-api");
@@ -581,7 +597,7 @@ public sealed class VisualiserTests(BrowserFixture fixture) : IClassFixture<Brow
         foreach (var heading in new[] { "Overview", "Security", "Resilience", "Cleanup", "Documentation drift" })
             await Expect(report.GetByRole(AriaRole.Heading, new() { Name = heading, Exact = true, Level = 2 })).ToBeVisibleAsync();
         await Expect(report.Locator("#overview svg")).ToBeVisibleAsync();
-        await Expect(report.Locator("#drift")).ToContainTextAsync("Validated orders");
+        await Expect(report.Locator("#drift")).ToContainTextAsync("Standby warehouse route");
         await report.CloseAsync();
     }
 
@@ -608,7 +624,7 @@ public sealed class VisualiserTests(BrowserFixture fixture) : IClassFixture<Brow
         await Expect(Chart.Locator(".map-node.trace-root")).ToContainTextAsync("asp-northstar-commerce");
         await Expect(Node("order-routing-api")).ToBeVisibleAsync();
         await Expect(Inspector.GetByLabel("Resilience")).ToContainTextAsync("Not zone-redundant");
-        await Expect(Inspector.GetByLabel("Resilience")).ToContainTextAsync("depend on it or receive its data");
+        await Expect(Inspector.GetByLabel("Resilience")).ToContainTextAsync("rely on it: they depend on it, send it data or receive its data");
     }
 
     [Fact]

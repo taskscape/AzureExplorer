@@ -6,9 +6,10 @@ namespace AzureArchitecture.Topology;
 public sealed record AzureSnapshot(
     int Version, DateTimeOffset CapturedAt, SubscriptionInfo[] Subscriptions,
     ResourceGroup[] Groups, TopologyResource[] Resources, Connection[] Connections, string[] Notices,
-    CostSummary? Costs = null, AzureRecommendation[]? Recommendations = null, ChangeLog? ChangeLog = null)
+    CostSummary? Costs = null, AzureRecommendation[]? Recommendations = null, ChangeLog? ChangeLog = null,
+    TelemetryWindow? Telemetry = null)
 {
-    public const int CurrentVersion = 4;
+    public const int CurrentVersion = 5;
     public static JsonSerializerOptions Json { get; } = new(JsonSerializerDefaults.Web)
     {
         WriteIndented = true,
@@ -47,7 +48,9 @@ public sealed record AzureSnapshot(
             Groups.All(group => group is not null && !string.IsNullOrWhiteSpace(group.Name) && group.Location is not null &&
                 Guid.TryParse(group.SubscriptionId, out _)) &&
             Connections.All(link => link is not null && link.From is not null && link.To is not null &&
-                ids.Contains(link.From) && ids.Contains(link.To) && link.Channel is not null && link.Evidence is not null) &&
+                ids.Contains(link.From) && ids.Contains(link.To) && link.Channel is not null && link.Evidence is not null &&
+                (link.Calls is null || link.Calls.Calls >= 0 && link.Calls.Failed >= 0 && link.Calls.Failed <= link.Calls.Calls)) &&
+            (Telemetry is null || Telemetry.From <= Telemetry.To && Telemetry.UnmatchedCalls >= 0) &&
             Notices.All(notice => notice is not null) &&
             (Costs is null || Costs.Resources is not null && Costs.From <= Costs.To &&
                 Costs.Resources.All(cost => cost is not null && !string.IsNullOrWhiteSpace(cost.ResourceId) && cost.Currency is not null)) &&
@@ -75,11 +78,19 @@ public sealed record TopologyResource(
 }
 
 public enum ConnectionKind { Dependency, DataFlow, Reference, Access }
-public enum EvidenceSource { Azure, Documentation }
+// Azure configuration, architecture documents, or calls that Application Insights observed between resources.
+public enum EvidenceSource { Azure, Documentation, Telemetry }
 
 public sealed record Connection(
     string From, string To, ConnectionKind Kind, string Channel,
-    EvidenceSource Source, string Evidence, string? Document = null);
+    EvidenceSource Source, string Evidence, string? Document = null, CallStats? Calls = null);
+
+// How often a caller called a dependency during the telemetry window, and how many of those calls failed.
+public sealed record CallStats(long Calls, long Failed);
+
+// The period Application Insights calls were read for. Calls whose caller or target isn't a captured resource are
+// only counted, never named, because their targets can be any host or address.
+public sealed record TelemetryWindow(DateTimeOffset From, DateTimeOffset To, long UnmatchedCalls);
 
 // Actual cost per resource over a period, as reported by Cost Management. Collected only when requested.
 public sealed record CostSummary(DateOnly From, DateOnly To, ResourceCost[] Resources);

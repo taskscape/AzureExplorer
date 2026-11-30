@@ -43,6 +43,58 @@ public sealed class ReviewTests
             }
         }));
         Assert.Equal("zoneRedundant=false", cosmos?.ToString());
+
+        // Zones don't apply to child resources, networks, identities, governance or global services.
+        Assert.Equal((ZoneResilience.NotApplicable, "Runs where its parent resource runs"), Classify("order-intake"));
+        Assert.Equal(ZoneResilience.NotApplicable, Classify("vnet-northstar-hub").Item1);
+        Assert.Equal(ZoneResilience.NotApplicable, Classify("nsg-commerce-workers").Item1);
+        Assert.Equal(ZoneResilience.NotApplicable, Classify("id-northstar-commerce").Item1);
+        Assert.Equal(ZoneResilience.NotApplicable, Classify("afd-northstar-commerce").Item1);
+        Assert.Equal(ZoneResilience.Unknown, Classify("law-northstar-operations").Item1);
+        // An explicit setting on a child resource still decides.
+        Assert.Equal(ZoneResilience.ZoneRedundant, Classify("fulfillment-db").Item1);
+    }
+
+    [Fact]
+    public void Impact_reaches_senders_of_a_failed_receiver_but_not_monitoring_brokers_or_other_senders()
+    {
+        var api = Resource("Microsoft.Web/sites", "api");
+        var bus = Resource("Microsoft.ServiceBus/namespaces", "bus");
+        var worker = Resource("Microsoft.App/containerApps", "worker");
+        var sql = Resource("Microsoft.Sql/servers", "sql");
+        var sink = Resource("Microsoft.Web/sites", "status-sink");
+        var publisher = Resource("Microsoft.Web/sites", "publisher");
+        var insights = Resource("Microsoft.Insights/components", "appi");
+        var workspace = Resource("Microsoft.OperationalInsights/workspaces", "law");
+        Connection Flow(TopologyResource from, TopologyResource to, string channel) =>
+            new(from.Id, to.Id, ConnectionKind.DataFlow, channel, EvidenceSource.Azure, "properties.test");
+        var snapshot = new AzureSnapshot(AzureSnapshot.CurrentVersion, DateTimeOffset.UtcNow, [new SubscriptionInfo(Subscription, "Test")],
+            [new ResourceGroup("rg-test", "westeurope", Subscription)], [api, bus, worker, sql, sink, publisher, insights, workspace],
+            [
+                Flow(api, bus, "Orders"), Flow(bus, worker, "Deliveries"), Flow(worker, sql, "Committed records"),
+                Flow(worker, sink, "Status"), Flow(publisher, sink, "Prices"),
+                new Connection(insights.Id, workspace.Id, ConnectionKind.DataFlow, "Application telemetry → Log Analytics",
+                    EvidenceSource.Azure, "properties.WorkspaceResourceId")
+            ], []);
+        var index = new Visualiser.Components.Explorer.TopologyIndex(
+            Visualiser.Services.MapState.Empty with { Snapshot = snapshot }, false, null, null);
+        string[] Reached(TopologyResource root, Visualiser.Components.Explorer.TraceMode mode) =>
+            new Visualiser.Components.Explorer.TraceGraph(snapshot.Connections.Select(link =>
+                    (link.From, link.To, Visualiser.Components.Explorer.TraceGraph.Classify(link, index.FindAny))))
+                .Distances(root.Id, mode).Keys.Where(id => id != root.Id).Select(id => id.Split('/')[^1]).Order().ToArray();
+
+        // The worker can't commit its records when the database fails, so its status stops too. The status sink still
+        // accepts prices, so the publisher isn't affected. Before, a database had no dependents at all.
+        Assert.Equal(["status-sink", "worker"], Reached(sql, Visualiser.Components.Explorer.TraceMode.Impact));
+        // The namespace holds deliveries while the worker is down, so a failed worker doesn't affect it or the API.
+        Assert.Equal(["sql", "status-sink"], Reached(worker, Visualiser.Components.Explorer.TraceMode.Impact));
+        // A failed namespace stops the API sending, and starves the worker and what it writes to.
+        Assert.Equal(["api", "sql", "status-sink", "worker"], Reached(bus, Visualiser.Components.Explorer.TraceMode.Impact));
+        Assert.Equal(4, index.Dependents(bus.Id));
+        // Telemetry doesn't make an application depend on its workspace.
+        Assert.Equal(0, index.Dependents(workspace.Id));
+        // The worker relies on what delivers to it and what it delivers to, but not on another sender to the same sink.
+        Assert.Equal(["api", "bus", "sql", "status-sink"], Reached(worker, Visualiser.Components.Explorer.TraceMode.Dependencies));
     }
 
     [Fact]

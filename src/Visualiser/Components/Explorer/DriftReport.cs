@@ -49,8 +49,9 @@ internal sealed class DriftReport
         static (string, string) Pair(string left, string right) =>
             Ids.Compare(left, right) <= 0 ? (left.ToUpperInvariant(), right.ToUpperInvariant()) : (right.ToUpperInvariant(), left.ToUpperInvariant());
 
+        // Observed calls are named first, because they show the application-level link a document describes.
         var azure = new Dictionary<(string, string), Connection>();
-        foreach (var link in index.AzureLinks)
+        foreach (var link in index.AzureLinks.OrderBy(link => link.Source == EvidenceSource.Telemetry ? 0 : 1))
         {
             var (from, to) = (Root(link.From), Root(link.To));
             if (!Ids.Equals(from, to))
@@ -100,8 +101,8 @@ internal sealed class DriftReport
             .OrderBy(resource => resource.Group, Ids).ThenBy(resource => resource.Name, Ids).ToArray();
 
         return new DriftReport(index.State.Analysed, confirmed.ToArray(), unconfirmed.ToArray(), outside,
-            undocumented.Where(link => link.Kind is ConnectionKind.DataFlow or ConnectionKind.Access).ToArray(),
-            undocumented.Where(link => link.Kind == ConnectionKind.Dependency).ToArray(),
+            undocumented.Where(link => link.Kind is ConnectionKind.DataFlow or ConnectionKind.Access || link.Source == EvidenceSource.Telemetry).ToArray(),
+            undocumented.Where(link => link.Kind == ConnectionKind.Dependency && link.Source != EvidenceSource.Telemetry).ToArray(),
             unmentioned, candidates.Length, documentation.MissingResources);
     }
 }

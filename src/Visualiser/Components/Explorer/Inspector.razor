@@ -170,8 +170,8 @@
                     <span class="relation-direction">@Index.Find(link.From)?.Name <Icon Name="arrow" Size="12" /> @Index.Find(link.To)?.Name</span>
                 </summary>
                 <div class="relation-body">
-                    <div class="evidence-caption">@(link.Document ?? (link.Kind == ConnectionKind.Access ? "Azure role assignment" : "Azure configuration"))</div>
-                    <p>@link.Evidence</p>
+                    <div class="evidence-caption">@Labels.EvidenceOrigin(link, Index.Snapshot?.Telemetry)</div>
+                    <p>@link.Evidence@(link.Calls is { } calls ? $": {Labels.Calls(calls)}" : "")</p>
                     <div class="relation-actions"><button @onclick="() => Navigator.OpenResource(link.From)">Source <Icon Name="open" Size="12" /></button><button @onclick="() => Navigator.OpenResource(link.To)">Target <Icon Name="open" Size="12" /></button></div>
                 </div>
             </details>
@@ -229,14 +229,14 @@
         var count = Index.Dependents(id);
         var root = Index.RootOf(id);
         var through = Same(root, id) ? "" : $" through {Index.Name(root)}";
-        return count == 0 ? $"Nothing depends on it or receives its data{through}."
-            : $"{count} {(count == 1 ? "resource depends" : "resources depend")} on it or receive its data{through}.";
+        return count == 0 ? $"Nothing relies on it{through}."
+            : $"{count} {(count == 1 ? "resource relies" : "resources rely")} on it{through}: they depend on it, send it data or receive its data.";
     }
 
     private static string TraceHint(TraceMode mode) => mode switch
     {
-        TraceMode.Impact => "Everything that depends on this or receives data from it, directly or through others",
-        TraceMode.Dependencies => "Everything this depends on or receives data from, directly or through others",
+        TraceMode.Impact => "Everything that depends on this, sends it data or receives its data, directly or through others",
+        TraceMode.Dependencies => "Everything this depends on, sends data to or receives data from, directly or through others",
         _ => "Everything connected to this, in either direction"
     };
 
@@ -246,8 +246,8 @@
         var subject = $"{count} {(count == 1 ? "node" : "nodes")} in {trace.Groups} {(trace.Groups == 1 ? "group" : "groups")}";
         return trace.Mode switch
         {
-            TraceMode.Impact => count == 0 ? "Nothing on this chart depends on it or receives its data." : $"{subject} depend on it or receive its data.",
-            TraceMode.Dependencies => count == 0 ? "It relies on nothing on this chart." : $"It depends on or receives data from {subject}.",
+            TraceMode.Impact => count == 0 ? "Nothing on this chart relies on it." : $"{subject} rely on it.",
+            TraceMode.Dependencies => count == 0 ? "It relies on nothing on this chart." : $"It relies on {subject}.",
             _ => count == 0 ? "Nothing on this chart is connected to it." : $"{subject} are connected to it."
         };
     }

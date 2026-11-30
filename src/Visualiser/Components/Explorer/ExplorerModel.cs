@@ -156,7 +156,8 @@ internal sealed class ExplorerModel
     {
         if (!Options.ShowReferences)
             links = links.Where(link => link.Kind != ConnectionKind.Reference);
-        return Options.FlowOnly ? links.Where(link => link.Kind == ConnectionKind.DataFlow) : links;
+        // Observed calls carry data both ways, so they count as data flows here.
+        return Options.FlowOnly ? links.Where(link => link.Kind == ConnectionKind.DataFlow || link.Source == EvidenceSource.Telemetry) : links;
     }
 
     public bool Matches(TopologyResource resource) =>
@@ -327,7 +328,7 @@ internal sealed class ExplorerModel
     private (MapNode[] Nodes, MapEdge[] Edges, TraceResult Trace) ApplyTrace(MapNode[] nodes, MapEdge[] edges, string root)
     {
         var current = edges.Where(edge => !edge.Removed).ToArray();
-        var distance = new TraceGraph(current.Select(edge => (edge.From, edge.To, edge.Links[0].Kind == ConnectionKind.DataFlow)))
+        var distance = new TraceGraph(current.Select(edge => (edge.From, edge.To, TraceGraph.Classify(edge.Links, Index.FindAny))))
             .Distances(root, Options.Trace, Options.Depth);
         var reached = nodes.Where(node => distance.ContainsKey(node.Key)).ToArray();
         var kept = current.Where(edge => distance.ContainsKey(edge.From) && distance.ContainsKey(edge.To)).ToArray();

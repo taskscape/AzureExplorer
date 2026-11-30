@@ -19,6 +19,9 @@ public sealed record CollectorOptions
     public int CostDays { get; init; } = 30;
     // Days of Resource Graph change history to keep, up to 14. 0 skips it, because it names who made each change.
     public int ChangeDays { get; init; }
+    // Days of Application Insights dependency calls to read, up to 30. 0 skips them. The identity needs to read the
+    // Log Analytics workspaces that the Application Insights resources send their telemetry to.
+    public int TelemetryDays { get; init; }
 }
 
 public sealed class AzureCollector(ReadAzureCli read, int parallelism, CollectorOptions? options = null)
@@ -234,8 +237,81 @@ public sealed class AzureCollector(ReadAzureCli read, int parallelism, Collector
         }
 
         var costs = settings.Costs ? await ReadCostsAsync(subscriptions, multiple, notices, options) : null;
-        return Project(subscriptions, groups, details.Values, assignments, roleNames, notices, costs,
+        var snapshot = Project(subscriptions, groups, details.Values, assignments, roleNames, notices, costs,
             await recommendationsTask, await changesTask);
+        return settings.TelemetryDays > 0 ? await AddObservedCallsAsync(snapshot, options) : snapshot;
+    }
+
+    // Reads the dependency calls that each Application Insights resource recorded in its Log Analytics workspace and
+    // adds those between captured resources. Requests go to the cloud's Log Analytics API, the only host besides
+    // Resource Manager that the collector calls.
+    private async Task<AzureSnapshot> AddObservedCallsAsync(AzureSnapshot snapshot, ParallelOptions options)
+    {
+        var notices = new ConcurrentBag<string>(snapshot.Notices);
+        var to = DateTimeOffset.UtcNow;
+        var days = Math.Clamp(settings.TelemetryDays, 1, ObservedCalls.MaximumDays);
+        var byId = snapshot.Resources.ToDictionary(resource => resource.Id, Ids);
+        var components = snapshot.Resources.Where(resource => !resource.External &&
+            Ids.Equals(resource.Type, "Microsoft.Insights/components")).ToArray();
+        // Each workspace with the subscription of a component that sends to it, which selects the tenant for the token.
+        var workspaces = snapshot.Connections.Where(link => link.Source == EvidenceSource.Azure &&
+                Ids.Equals(byId.GetValueOrDefault(link.From)?.Type, "Microsoft.Insights/components") &&
+                Ids.Equals(byId.GetValueOrDefault(link.To)?.Type, "Microsoft.OperationalInsights/workspaces"))
+            .GroupBy(link => link.To, Ids).ToDictionary(group => group.Key, group => ArmScope.SubscriptionOf(group.First().From), Ids);
+        var unconnected = components.Count(component => !snapshot.Connections.Any(link => Ids.Equals(link.From, component.Id) &&
+            workspaces.ContainsKey(link.To)));
+        if (unconnected > 0)
+            notices.Add($"{unconnected} Application Insights resource(s) send to no captured Log Analytics workspace, so their calls weren't read.");
+        if (workspaces.Count == 0)
+            return snapshot with { Notices = Sorted(notices), Telemetry = new TelemetryWindow(to.AddDays(-days), to, 0) };
+
+        string endpoint;
+        try
+        {
+            var cloud = await read(options.CancellationToken, "cloud", "show");
+            endpoint = GetString(Value(cloud, "endpoints"), "logAnalyticsResourceId").TrimEnd('/');
+            if (!Uri.TryCreate(endpoint, UriKind.Absolute, out var uri) || uri.Scheme != Uri.UriSchemeHttps)
+                throw new InvalidOperationException("No Log Analytics endpoint.");
+        }
+        catch (Exception error) when (error is InvalidOperationException or JsonException)
+        {
+            notices.Add("Azure CLI did not report the cloud's Log Analytics endpoint, so Application Insights calls weren't read.");
+            return snapshot with { Notices = Sorted(notices) };
+        }
+
+        var body = JsonSerializer.Serialize(new { query = ObservedCalls.Query(days), timespan = $"P{days}D" });
+        var rows = new ConcurrentBag<DependencyRow>();
+        var answered = 0;
+        await Parallel.ForEachAsync(workspaces, options, async (workspace, token) =>
+        {
+            var path = string.Join('/', workspace.Key.Split('/').Select(Uri.EscapeDataString));
+            try
+            {
+                var response = await read(token, "rest", "--method", "post", "--url", $"{endpoint}/v1{path}/query",
+                    "--resource", endpoint, "--body", body, "--subscription", workspace.Value);
+                foreach (var row in ObservedCalls.ReadRows(response).ToArray())
+                    rows.Add(row);
+                Interlocked.Increment(ref answered);
+            }
+            catch (Exception error) when (error is InvalidOperationException or JsonException or KeyNotFoundException)
+            {
+                notices.Add($"Application Insights calls unavailable from {byId.GetValueOrDefault(workspace.Key)?.Name ?? workspace.Key.Split('/')[^1]}. " +
+                    "Reading the workspace's logs requires Reader or Log Analytics Reader.");
+            }
+        });
+
+        if (answered == 0)
+            return snapshot with { Notices = Sorted(notices) };
+        var (links, unmatched) = ObservedCalls.Match(rows, snapshot.Resources);
+        return snapshot with
+        {
+            Connections = snapshot.Connections.Concat(links).OrderBy(link => link.From, Ids).ThenBy(link => link.To, Ids)
+                .ThenBy(link => link.Evidence, StringComparer.Ordinal).ToArray(),
+            Notices = Sorted(notices),
+            Telemetry = new TelemetryWindow(to.AddDays(-days), to, unmatched)
+        };
+
+        static string[] Sorted(IEnumerable<string> items) => items.Distinct().Order(StringComparer.Ordinal).ToArray();
     }
 
     private string? ManagementGroupScope => string.IsNullOrWhiteSpace(settings.ManagementGroup) ? null : settings.ManagementGroup.Trim();
