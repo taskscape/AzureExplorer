@@ -169,6 +169,52 @@ public sealed class CollectorTests
     }
 
     [Fact]
+    public async Task Names_each_parent_of_an_unavailable_child_collection_with_its_own_parents()
+    {
+        // Every blob service is called "default", so a notice naming only the blob service would merge the storage accounts.
+        // The fixture has one storage account, so a copy of it is added to the inventory and answered like the original.
+        const string original = "stnorthstarevidence", copy = "stnorthstararchive";
+        var replay = new AzureCliReplay();
+        var collector = new AzureCollector(async (token, arguments) =>
+        {
+            if (arguments is ["rest", "--method", "get", "--url", var url, ..] && url.Contains("/blobServices/default/containers?", StringComparison.Ordinal))
+                throw new InvalidOperationException("Simulated failure.");
+            if (arguments.Any(argument => argument.Contains(copy, StringComparison.Ordinal)))
+                return Rename(await replay.ReadAsync(token, arguments.Select(argument => argument.Replace(copy, original)).ToArray()));
+            var result = await replay.ReadAsync(token, arguments);
+            if (result.ValueKind != JsonValueKind.Object || !result.TryGetProperty("data", out var rows) || rows.ValueKind != JsonValueKind.Array ||
+                rows.EnumerateArray().FirstOrDefault(row => row.TryGetProperty("id", out var id) &&
+                    id.GetString()!.EndsWith("/storageAccounts/" + original, StringComparison.Ordinal)) is not { ValueKind: JsonValueKind.Object } account)
+                return result;
+            var page = JsonSerializer.Deserialize<Dictionary<string, JsonElement>>(result.GetRawText())!;
+            page["data"] = JsonSerializer.SerializeToElement(rows.EnumerateArray().Append(Rename(account)));
+            return JsonSerializer.SerializeToElement(page);
+        }, 6);
+
+        var snapshot = await collector.CollectAsync(CancellationToken.None);
+
+        Assert.Equal([
+            $"Azure collection containers unavailable for {copy}/default (Microsoft.Storage/storageAccounts/blobServices).",
+            $"Azure collection containers unavailable for {original}/default (Microsoft.Storage/storageAccounts/blobServices)."
+        ], snapshot.Notices.Where(notice => notice.StartsWith("Azure collection containers ", StringComparison.Ordinal)));
+
+        static JsonElement Rename(JsonElement element) => JsonDocument.Parse(element.GetRawText().Replace(original, copy)).RootElement.Clone();
+    }
+
+    [Theory]
+    [InlineData("/subscriptions/11111111-1111-4111-8111-111111111111/resourceGroups/rg/providers/Microsoft.Storage/storageAccounts/stcontoso",
+        "stcontoso")]
+    [InlineData("/subscriptions/11111111-1111-4111-8111-111111111111/resourceGroups/rg/providers/Microsoft.Storage/storageAccounts/stcontoso/blobServices/default",
+        "stcontoso/default")]
+    [InlineData("/subscriptions/11111111-1111-4111-8111-111111111111/resourceGroups/rg/providers/Microsoft.Sql/servers/order-sql/providers/Microsoft.Insights/diagnosticSettings/diagnostics",
+        "order-sql/diagnostics")]
+    [InlineData("/subscriptions/11111111-1111-4111-8111-111111111111/resourceGroups/rg/providers/Microsoft.Web/sites/providers/slots/staging",
+        "providers/staging")]
+    [InlineData("not an ARM ID", "not an ARM ID")]
+    public void Names_resources_with_the_resources_they_belong_to(string id, string expected) =>
+        Assert.Equal(expected, ArmId.QualifiedName(id));
+
+    [Fact]
     public async Task Reads_the_inventory_through_paged_resource_graph_queries_and_reads_only_rows_without_properties()
     {
         var replay = new AzureCliReplay();
