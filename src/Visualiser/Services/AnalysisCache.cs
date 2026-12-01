@@ -39,7 +39,7 @@ internal sealed class AnalysisCache(string folder, ILogger? logger = null)
         {
             Directory.CreateDirectory(folder);
             await File.WriteAllTextAsync(temporary, output, cancellationToken);
-            File.Move(temporary, path, overwrite: true);
+            await AzureArchitecture.Topology.FileReplace.MoveAsync(temporary, path, cancellationToken);
             Prune();
         }
         catch (Exception error) when (error is IOException or UnauthorizedAccessException)

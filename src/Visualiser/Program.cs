@@ -44,6 +44,7 @@ internal static class VisualiserApplication
                 : services.GetRequiredService<AzureRestTransport>().ReadAsync, 6, options, logs.CreateLogger<AzureCollector>()).CollectAsync(token);
         });
         builder.Services.AddSingleton<TopologyRefreshService>();
+        builder.Services.AddHealthChecks().AddCheck<TopologyHealth>("topology");
         builder.Services.AddHostedService(services => services.GetRequiredService<TopologyRefreshService>());
         // Optional Microsoft Entra ID sign-in for a hosted deployment. The default is local access without sign-in.
         TopologyAccess.Add(builder);
@@ -56,6 +57,7 @@ internal static class VisualiserApplication
 
         app.UseStatusCodePagesWithReExecute("/not-found", createScopeForStatusCodePages: true);
         TopologyAccess.UseSignIn(app);
+        TopologyHealth.Map(app);
         app.UseAntiforgery();
         app.MapStaticAssets();
         app.MapRazorComponents<App>().AddInteractiveServerRenderMode();

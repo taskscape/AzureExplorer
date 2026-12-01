@@ -13,11 +13,11 @@ public static class SnapshotFile
             await using (var stream = File.Create(temporary))
                 await JsonSerializer.SerializeAsync(stream, snapshot, AzureSnapshot.Json, cancellationToken);
             cancellationToken.ThrowIfCancellationRequested();
-            File.Move(temporary, path, overwrite: true);
+            await FileReplace.MoveAsync(temporary, path, cancellationToken);
         }
         finally
         {
-            File.Delete(temporary);
+            FileReplace.DeleteQuietly(temporary);
         }
     }
 
