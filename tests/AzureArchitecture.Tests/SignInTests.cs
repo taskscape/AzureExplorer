@@ -1,3 +1,4 @@
+using System.Text.Json;
 using System.Net;
 using System.Security.Claims;
 using System.Text.Encodings.Web;
@@ -64,6 +65,13 @@ public sealed class SignInTests(BrowserFixture fixture) : IClassFixture<BrowserF
             var location = response.Headers.Location!.AbsoluteUri;
             Assert.StartsWith($"https://login.microsoftonline.com/{Tenant}/oauth2/v2.0/authorize?", location);
             Assert.Contains($"client_id={ClientId}", location);
+        }
+
+        // Health probes can't sign in, so the health endpoint answers without a sign-in, and says nothing else.
+        using (var health = await client.GetAsync("/healthz"))
+        {
+            Assert.Equal(HttpStatusCode.OK, health.StatusCode);
+            Assert.Equal("Healthy", JsonDocument.Parse(await health.Content.ReadAsStringAsync()).RootElement.GetProperty("status").GetString());
         }
 
         // A signed-in user without the viewer role is refused, with the role named.

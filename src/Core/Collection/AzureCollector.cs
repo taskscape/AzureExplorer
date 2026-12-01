@@ -484,6 +484,10 @@ public sealed class AzureCollector(ReadAzureCli read, int parallelism, Collector
                 foreach (var row in ObservedCalls.ReadRows(response).ToArray())
                     rows.Add(row);
                 Interlocked.Increment(ref answered);
+                // The rows that came back are still used: observed calls are only counted, never compared between captures.
+                if (ObservedCalls.PartialError(response) is { } partial)
+                    Gap(notices, $"Application Insights calls from {byId.GetValueOrDefault(workspace.Key)?.Name ?? workspace.Key.Split('/')[^1]} " +
+                        $"may be incomplete. Log Analytics returned only part of the result ({partial}).");
             }
             catch (Exception error) when (error is InvalidOperationException or JsonException or KeyNotFoundException)
             {

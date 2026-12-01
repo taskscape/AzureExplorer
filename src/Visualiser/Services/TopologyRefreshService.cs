@@ -81,6 +81,12 @@ internal sealed class TopologyRefreshService : BackgroundService
     public string AnalysisHint => analyser.ConfigurationHint;
     public MapState Current => Volatile.Read(ref current);
 
+    // The refresh loop failed on its last run with an error it doesn't expect, such as a broken file system.
+    public bool RefreshFailing => Volatile.Read(ref loopFailure) is not null;
+
+    // The last Refresh Azure ended in an error rather than a new snapshot. Cancelling it doesn't count.
+    public bool LastCaptureFailed { get; private set; }
+
     // Raised after the state changes. Handlers run on the thread that changed it and must not block.
     public event Action? Changed;
 
@@ -272,6 +278,8 @@ internal sealed class TopologyRefreshService : BackgroundService
         Notify();
 
         string? notice = null;
+        // Null when cancelled, which says nothing about whether Azure can be read.
+        bool? failed = false;
         try
         {
             try
@@ -281,6 +289,7 @@ internal sealed class TopologyRefreshService : BackgroundService
             }
             catch (Exception error) when (error is IOException or UnauthorizedAccessException or JsonException or InvalidOperationException)
             {
+                failed = true;
                 notice = "Azure refresh failed. " + error switch
                 {
                     AzureSignInException or AzureCaptureTimeoutException => error.Message,
@@ -298,15 +307,19 @@ internal sealed class TopologyRefreshService : BackgroundService
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
             notice = "Azure refresh cancelled.";
+            failed = null;
         }
         catch (Exception error)
         {
             // Without this, the error would end the user's connection to the page.
+            failed = true;
             notice = "Azure refresh failed unexpectedly. The server log has the details.";
             logger.LogError(error, "Azure refresh failed unexpectedly.");
         }
         finally
         {
+            if (failed is { } outcome)
+                LastCaptureFailed = outcome;
             lock (sync)
                 current = current with { Capturing = false, CaptureNotice = notice };
             Notify();

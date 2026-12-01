@@ -75,6 +75,28 @@ public static class ObservedCalls
         "by Component = tostring(_ResourceId), Role = AppRoleName, Type = DependencyType, Target " +
         $"| top {MaximumRows} by Calls desc";
 
+    // Log Analytics answers 200 OK with the rows it could read and an error with the code PartialError when part of a
+    // query failed, for example because a result limit was reached. Returns the most specific code it gives, or null for
+    // a complete result. Only codes are read: the error's messages can quote the query or the data.
+    public static string? PartialError(JsonElement response)
+    {
+        if (response.ValueKind != JsonValueKind.Object || !response.TryGetProperty("error", out var error) ||
+            error.ValueKind != JsonValueKind.Object)
+            return null;
+        var detail = error.TryGetProperty("details", out var details) && details.ValueKind == JsonValueKind.Array
+            ? details.EnumerateArray().Select(item => Code(item, "innererror") ?? Code(item, null)).FirstOrDefault(code => code is not null)
+            : null;
+        return detail ?? Code(error, null) ?? "PartialError";
+
+        static string? Code(JsonElement item, string? inner)
+        {
+            if (inner is not null)
+                item = item.ValueKind == JsonValueKind.Object && item.TryGetProperty(inner, out var nested) ? nested : default;
+            return item.ValueKind == JsonValueKind.Object && item.TryGetProperty("code", out var code) && code.ValueKind == JsonValueKind.String
+                ? AzureRequestException.SafeCode(code.GetString()) : null;
+        }
+    }
+
     public static IEnumerable<DependencyRow> ReadRows(JsonElement response)
     {
         if (response.ValueKind != JsonValueKind.Object || !response.TryGetProperty("tables", out var tables) ||
