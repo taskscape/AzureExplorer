@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using AzureArchitecture.Collector;
@@ -86,6 +87,81 @@ public sealed class CaptureGapTests
         Assert.Equal(good.Notices, recovered.Notices);
         Assert.Equal(good.Connections, recovered.Connections);
         Assert.Equal(SnapshotHistory.Fingerprint(good), SnapshotHistory.Fingerprint(recovered));
+    }
+
+    // Reads the simulated estate with the evidence container listing throttled the first given number of times, with Azure
+    // asking for a wait longer than a single request may stall for. Returns when each listing was sent.
+    private static async Task<(AzureSnapshot Snapshot, DateTimeOffset[] Attempts)> CaptureThrottledAsync(TimeSpan wait, CollectorOptions options,
+        int times = 1)
+    {
+        var replay = new AzureCliReplay();
+        var attempts = new ConcurrentQueue<DateTimeOffset>();
+        ReadAzureCli read = (token, arguments) =>
+        {
+            if (string.Join(' ', arguments).Contains("stnorthstarevidence/blobServices/default/containers", StringComparison.OrdinalIgnoreCase))
+            {
+                attempts.Enqueue(DateTimeOffset.UtcNow);
+                if (attempts.Count <= times)
+                    throw new AzureRequestException("Simulated throttling.", "Azure Resource Manager", 429, "TooManyRequests", "req-1", null, 1,
+                        transient: true) { RetryAt = DateTimeOffset.UtcNow + wait };
+            }
+            return replay.ReadAsync(token, arguments);
+        };
+        var snapshot = await new AzureCollector(read, 6, options).CollectAsync(CancellationToken.None);
+        return (snapshot, attempts.ToArray());
+    }
+
+    [Fact]
+    public async Task Waits_as_long_as_azure_asks_before_reading_a_throttled_collection_again()
+    {
+        var good = await new AzureCliReplay().CaptureAsync(CancellationToken.None);
+
+        var (recovered, attempts) = await CaptureThrottledAsync(TimeSpan.FromMilliseconds(500), Quick);
+
+        Assert.Equal(2, attempts.Length);
+        Assert.True(attempts[1] - attempts[0] >= TimeSpan.FromMilliseconds(500),
+            $"Tried again after {(attempts[1] - attempts[0]).TotalMilliseconds} ms.");
+        Assert.Equal(good.Gaps, recovered.Gaps);
+        Assert.Equal(good.Notices, recovered.Notices);
+        Assert.Equal(SnapshotHistory.Fingerprint(good), SnapshotHistory.Fingerprint(recovered));
+    }
+
+    [Fact]
+    public async Task Does_not_wait_longer_than_the_limit_for_a_throttled_read()
+    {
+        var good = await new AzureCliReplay().CaptureAsync(CancellationToken.None);
+
+        var (bad, attempts) = await CaptureThrottledAsync(TimeSpan.FromMinutes(5), Quick with { MaxThrottleWait = TimeSpan.FromSeconds(1) });
+
+        Assert.Single(attempts);
+        var gap = NewGap(good, bad);
+        Assert.Equal(("Microsoft.Storage/storageAccounts/blobServices/containers", true), (gap.Type, gap.Transient));
+        Assert.Contains(bad.Notices, notice => notice.EndsWith("Azure Resource Manager throttled the request (TooManyRequests).", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public async Task Does_not_wait_out_throttling_when_the_capture_would_run_out_of_time()
+    {
+        var good = await new AzureCliReplay().CaptureAsync(CancellationToken.None);
+
+        // Two minutes are kept for the rest of the capture, which leaves 30 seconds to wait.
+        var (bad, attempts) = await CaptureThrottledAsync(TimeSpan.FromSeconds(40), Quick with { Timeout = TimeSpan.FromMinutes(2.5) });
+
+        Assert.Single(attempts);
+        Assert.True(NewGap(good, bad).Transient);
+    }
+
+    [Fact]
+    public async Task Still_reads_again_what_failed_briefly_when_little_of_the_time_limit_is_left()
+    {
+        var good = await new AzureCliReplay().CaptureAsync(CancellationToken.None);
+
+        // Less than the two minutes kept back for waiting out throttling.
+        var (recovered, failures) = await CaptureAsync(new AzureCliReplay(), Reads("Microsoft.Authorization/roleAssignments"),
+            transient: true, times: 1, options: Quick with { Timeout = TimeSpan.FromSeconds(90) });
+
+        Assert.Equal(2, failures);
+        Assert.Equal(good.Gaps, recovered.Gaps);
     }
 
     [Fact]

@@ -243,12 +243,14 @@ public sealed class AzureRestTransport : IDisposable
                     var code = AzureRequestException.ReadErrorCode(await ReadErrorBodyAsync(response, cancellationToken));
                     var reason = $"HTTP {status}" + (code is null ? "" : $" ({code})");
                     var transient = AzureRequestException.IsTransientStatus(status);
+                    DateTimeOffset? retryAt = null;
                     if (status == 429)
                         capture?.CountThrottled();
-                    if (transient && attempt < Attempts)
+                    if (transient)
                     {
-                        var (delay, source) = RetryDelay(response, attempt);
-                        if (delay <= MaxServerDelay)
+                        var requested = RetryTiming.Requested(response);
+                        var (delay, source) = requested ?? (Backoff(attempt), "backoff");
+                        if (attempt < Attempts && delay <= MaxServerDelay)
                         {
                             if (status == 429)
                                 Pause(service, delay);
@@ -258,11 +260,17 @@ public sealed class AzureRestTransport : IDisposable
                             await Task.Delay(delay, cancellationToken);
                             continue;
                         }
-                        // A capture that stalls for that long is worse than a notice, and retrying sooner than asked is refused.
-                        AzureLog.RetryDelayTooLong(logger, service, describe, (long)delay.TotalMilliseconds, (long)MaxServerDelay.TotalMilliseconds);
+                        // A request that stalls for that long holds up the rest of the capture, and retrying sooner than asked is
+                        // refused.
+                        if (attempt < Attempts)
+                            AzureLog.RetryDelayTooLong(logger, service, describe, (long)delay.TotalMilliseconds, (long)MaxServerDelay.TotalMilliseconds);
+                        // Whether the wait was too long or the attempts ran out, the caller is told when Azure will take the
+                        // request again, so a later try isn't sent sooner.
+                        if (requested is { } asked)
+                            retryAt = DateTimeOffset.UtcNow + asked.Delay;
                     }
                     throw Failed(new AzureRequestException($"{service} returned {reason} for {describe}.", service, status, code, requestId,
-                        capture?.CorrelationId, attempt, transient), describe, reason);
+                        capture?.CorrelationId, attempt, transient) { RetryAt = retryAt }, describe, reason);
                 }
 
                 var text = await response.Content.ReadAsStringAsync(cancellationToken);
@@ -290,10 +298,6 @@ public sealed class AzureRestTransport : IDisposable
     }
 
     private TimeSpan Backoff(int attempt) => RetryTiming.Backoff(attempt, MaxRetryDelay);
-
-    // How long Azure asked to wait, or without that, the backoff.
-    private (TimeSpan Delay, string Source) RetryDelay(HttpResponseMessage response, int attempt) =>
-        RetryTiming.Requested(response) ?? (Backoff(attempt), "backoff");
 
     private async Task WaitForPauseAsync(string service, CancellationToken cancellationToken)
     {
