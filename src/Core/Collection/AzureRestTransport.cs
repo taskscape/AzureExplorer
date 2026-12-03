@@ -243,6 +243,7 @@ public sealed class AzureRestTransport : IDisposable
                     var code = AzureRequestException.ReadErrorCode(await ReadErrorBodyAsync(response, cancellationToken));
                     var reason = $"HTTP {status}" + (code is null ? "" : $" ({code})");
                     var transient = AzureRequestException.IsTransientStatus(status);
+                    DateTimeOffset? retryAt = null;
                     if (status == 429)
                         capture?.CountThrottled();
                     if (transient && attempt < Attempts)
@@ -258,11 +259,13 @@ public sealed class AzureRestTransport : IDisposable
                             await Task.Delay(delay, cancellationToken);
                             continue;
                         }
-                        // A capture that stalls for that long is worse than a notice, and retrying sooner than asked is refused.
+                        // A request that stalls for that long holds up the rest of the capture, and retrying sooner than asked is
+                        // refused. The caller is told when Azure will take it again, so it can try once more at the end.
                         AzureLog.RetryDelayTooLong(logger, service, describe, (long)delay.TotalMilliseconds, (long)MaxServerDelay.TotalMilliseconds);
+                        retryAt = DateTimeOffset.UtcNow + delay;
                     }
                     throw Failed(new AzureRequestException($"{service} returned {reason} for {describe}.", service, status, code, requestId,
-                        capture?.CorrelationId, attempt, transient), describe, reason);
+                        capture?.CorrelationId, attempt, transient) { RetryAt = retryAt }, describe, reason);
                 }
 
                 var text = await response.Content.ReadAsStringAsync(cancellationToken);

@@ -30,6 +30,9 @@ public sealed partial class AzureRequestException(
     // Throttling, a timeout, a server error or no connection: the same request may succeed later.
     public bool Transient { get; } = transient;
 
+    // When Azure asked for a longer wait than one request may stall for, the time it said the request may be tried again.
+    public DateTimeOffset? RetryAt { get; init; }
+
     // A sentence for a capture notice, such as "Azure answered HTTP 403 (AuthorizationFailed)." It names no resource,
     // because the notice it is added to already does.
     public string Explanation => Status switch

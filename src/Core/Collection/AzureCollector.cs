@@ -29,6 +29,9 @@ public sealed record CollectorOptions
     public TimeSpan Timeout { get; init; } = TimeSpan.FromMinutes(30);
     // The pause before reads that failed because of throttling, a timeout or an outage are tried once more.
     public TimeSpan RetryPause { get; init; } = TimeSpan.FromSeconds(10);
+    // The longest that second try waits when Azure asked for a longer wait than one request may stall for, as Storage
+    // does when a capture uses up its five-minute allowance of management reads. Reads asked to wait longer stay gaps.
+    public TimeSpan MaxThrottleWait { get; init; } = TimeSpan.FromMinutes(6);
 }
 
 public sealed class AzureCollector(ReadAzureCli read, int parallelism, CollectorOptions? options = null, ILogger? logger = null)
@@ -144,11 +147,15 @@ public sealed class AzureCollector(ReadAzureCli read, int parallelism, Collector
         using var scope = logger.BeginScope(new Dictionary<string, object> { ["CaptureId"] = capture.CorrelationId });
         var started = Stopwatch.GetTimestamp();
         using var limit = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        DateTimeOffset? deadline = null;
         if (settings.Timeout > TimeSpan.Zero)
+        {
             limit.CancelAfter(settings.Timeout);
+            deadline = DateTimeOffset.UtcNow + settings.Timeout;
+        }
         try
         {
-            var snapshot = await CaptureAsync(limit.Token);
+            var snapshot = await CaptureAsync(deadline, limit.Token);
             if (guard.Failure is { } failure)
                 throw failure;
             AzureLog.CaptureCompleted(logger, capture.CorrelationId, Elapsed(), snapshot.Resources.Count(resource => !resource.External),
@@ -197,13 +204,24 @@ public sealed class AzureCollector(ReadAzureCli read, int parallelism, Collector
     // What one capture found it couldn't read: notices for people, gaps for comparisons, and reads to try again.
     private sealed class Report
     {
+        // When the capture runs out of time, or null without a time limit.
+        public DateTimeOffset? Deadline { get; init; }
         public ConcurrentBag<string> Notices { get; } = new();
         public ConcurrentBag<CaptureGap> Gaps { get; } = new();
         public ConcurrentBag<PendingRead> Retries { get; } = new();
     }
 
     // A read that failed transiently. Area describes what it would leave out if it fails again.
-    private sealed record PendingRead(string Notice, Func<string, bool, CaptureGap> Area, Func<CancellationToken, Task> Read);
+    private sealed record PendingRead(string Notice, Func<string, bool, CaptureGap> Area, Func<CancellationToken, Task> Read, Exception Error)
+    {
+        public DateTimeOffset? RetryAt => (Error as AzureRequestException)?.RetryAt;
+    }
+
+    // Time kept back for the rest of a capture after waiting out throttling, so the wait doesn't make it run out of time.
+    private static readonly TimeSpan CaptureReserve = TimeSpan.FromMinutes(2);
+
+    // Retry-After is given in whole seconds, so a retry waits a moment past it.
+    private static readonly TimeSpan RetryMargin = TimeSpan.FromSeconds(1);
 
     // Records a part of Azure the capture couldn't read. With a retry, a transient failure is queued for one more try
     // at the end of the capture instead.
@@ -212,7 +230,7 @@ public sealed class AzureCollector(ReadAzureCli read, int parallelism, Collector
     {
         if (retry is not null && Transient(error))
         {
-            report.Retries.Add(new PendingRead(notice, area, retry));
+            report.Retries.Add(new PendingRead(notice, area, retry, error));
             return;
         }
         var text = Gap(report.Notices, notice, error);
@@ -222,16 +240,39 @@ public sealed class AzureCollector(ReadAzureCli read, int parallelism, Collector
 
     // Throttling and outages are usually over within seconds, so reads that failed that way are tried once more
     // after a pause. A read that fails again becomes a gap.
+    // Azure can ask for a wait of minutes, as Storage does once a capture has used up its allowance of management reads.
+    // The second try then waits until Azure takes requests again, up to MaxThrottleWait, and only while the capture
+    // has time left to finish. A read that would have to wait longer becomes a gap without being sent again too soon.
     private async Task RetryAsync(Report report, ParallelOptions options)
     {
         var pending = report.Retries.ToArray();
         report.Retries.Clear();
         if (pending.Length == 0)
             return;
-        AzureLog.RetryingReads(logger, pending.Length, (long)settings.RetryPause.TotalMilliseconds);
-        if (settings.RetryPause > TimeSpan.Zero)
-            await Task.Delay(settings.RetryPause, options.CancellationToken);
-        await Parallel.ForEachAsync(pending, options, async (retry, token) =>
+        var now = DateTimeOffset.UtcNow;
+        var longest = settings.MaxThrottleWait;
+        if (report.Deadline is { } deadline && deadline - now - CaptureReserve < longest)
+            longest = deadline - now - CaptureReserve;
+        var pause = settings.RetryPause;
+        var ready = new List<PendingRead>();
+        foreach (var retry in pending)
+        {
+            var wait = retry.RetryAt is { } at ? at - now + RetryMargin : TimeSpan.Zero;
+            if (wait > longest)
+            {
+                Missed(report, retry.Notice, retry.Error, retry.Area);
+                continue;
+            }
+            ready.Add(retry);
+            if (wait > pause)
+                pause = wait;
+        }
+        if (ready.Count == 0)
+            return;
+        AzureLog.RetryingReads(logger, ready.Count, (long)pause.TotalMilliseconds);
+        if (pause > TimeSpan.Zero)
+            await Task.Delay(pause, options.CancellationToken);
+        await Parallel.ForEachAsync(ready, options, async (retry, token) =>
         {
             try
             {
@@ -245,7 +286,7 @@ public sealed class AzureCollector(ReadAzureCli read, int parallelism, Collector
         });
     }
 
-    private async Task<AzureSnapshot> CaptureAsync(CancellationToken cancellationToken)
+    private async Task<AzureSnapshot> CaptureAsync(DateTimeOffset? deadline, CancellationToken cancellationToken)
     {
         var accounts = await read(cancellationToken, "account", "list");
         var subscriptions = string.IsNullOrWhiteSpace(settings.ManagementGroup)
@@ -253,7 +294,7 @@ public sealed class AzureCollector(ReadAzureCli read, int parallelism, Collector
             : await SelectManagementGroupAsync(accounts, settings.ManagementGroup.Trim(), cancellationToken);
         var multiple = subscriptions.Length > 1;
         AzureLog.CaptureStarted(logger, AzureCapture.Current?.CorrelationId ?? "", subscriptions.Length);
-        var report = new Report();
+        var report = new Report { Deadline = deadline };
         var notices = report.Notices;
         var options = new ParallelOptions { MaxDegreeOfParallelism = parallelism, CancellationToken = cancellationToken };
 

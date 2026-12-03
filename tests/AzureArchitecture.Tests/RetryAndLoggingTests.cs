@@ -71,12 +71,15 @@ public sealed class RetryAndLoggingTests
         http.Failures.Enqueue(HttpStatusCode.TooManyRequests);
         using var transport = await SignedInAsync(http, maxServerDelay: TimeSpan.FromMilliseconds(100));
         var watch = Stopwatch.StartNew();
+        var sent = DateTimeOffset.UtcNow;
 
         var error = await Assert.ThrowsAsync<AzureRequestException>(() => transport.ReadAsync(CancellationToken.None, GroupList));
 
         Assert.True(watch.Elapsed < TimeSpan.FromSeconds(5));
         Assert.Equal((429, true, 1), (error.Status, error.Transient, error.Attempts));
         Assert.Single(http.Requests);
+        // The caller is told when Azure will take the request again.
+        Assert.InRange(error.RetryAt!.Value - sent, TimeSpan.FromSeconds(29), TimeSpan.FromSeconds(36));
     }
 
     [Fact]
