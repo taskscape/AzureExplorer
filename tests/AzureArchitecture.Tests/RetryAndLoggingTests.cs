@@ -83,6 +83,20 @@ public sealed class RetryAndLoggingTests
     }
 
     [Fact]
+    public async Task Says_when_azure_takes_a_request_again_after_the_last_attempt_was_throttled()
+    {
+        var http = new ArmHttpReplay(new AzureCliReplay()) { RetryAfter = TimeSpan.FromMilliseconds(50) };
+        for (var attempt = 0; attempt < 4; attempt++)
+            http.Failures.Enqueue(HttpStatusCode.TooManyRequests);
+        using var transport = await SignedInAsync(http);
+
+        var error = await Assert.ThrowsAsync<AzureRequestException>(() => transport.ReadAsync(CancellationToken.None, GroupList));
+
+        Assert.Equal((429, 4), (error.Status, error.Attempts));
+        Assert.NotNull(error.RetryAt);
+    }
+
+    [Fact]
     public async Task Waits_for_the_resource_graph_quota_to_reset_when_there_is_no_retry_after()
     {
         var http = new ArmHttpReplay(new AzureCliReplay()) { FailureHeaders = { ["x-ms-user-quota-resets-after"] = "00:00:00.300" } };

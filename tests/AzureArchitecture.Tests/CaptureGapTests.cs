@@ -152,6 +152,19 @@ public sealed class CaptureGapTests
     }
 
     [Fact]
+    public async Task Still_reads_again_what_failed_briefly_when_little_of_the_time_limit_is_left()
+    {
+        var good = await new AzureCliReplay().CaptureAsync(CancellationToken.None);
+
+        // Less than the two minutes kept back for waiting out throttling.
+        var (recovered, failures) = await CaptureAsync(new AzureCliReplay(), Reads("Microsoft.Authorization/roleAssignments"),
+            transient: true, times: 1, options: Quick with { Timeout = TimeSpan.FromSeconds(90) });
+
+        Assert.Equal(2, failures);
+        Assert.Equal(good.Gaps, recovered.Gaps);
+    }
+
+    [Fact]
     public async Task Keeps_a_transient_gap_out_of_the_history_but_archives_a_lasting_one()
     {
         var good = await new AzureCliReplay().CaptureAsync(CancellationToken.None);

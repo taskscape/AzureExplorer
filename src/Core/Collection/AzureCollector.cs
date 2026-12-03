@@ -257,8 +257,10 @@ public sealed class AzureCollector(ReadAzureCli read, int parallelism, Collector
         var ready = new List<PendingRead>();
         foreach (var retry in pending)
         {
+            // A read Azure asked to wait no longer than the usual pause for is tried again as before, however little
+            // time the capture has left. Only a longer wait is held against the limit.
             var wait = retry.RetryAt is { } at ? at - now + RetryMargin : TimeSpan.Zero;
-            if (wait > longest)
+            if (wait > settings.RetryPause && wait > longest)
             {
                 Missed(report, retry.Notice, retry.Error, retry.Area);
                 continue;
